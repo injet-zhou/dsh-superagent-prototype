@@ -1,6 +1,7 @@
 /** Context-aware shared UI widgets: page/section headers, timestamps, Markdown rendering, and confirmation actions. */
 import { Fragment, useState, type ReactNode } from 'react'
 import type { SetupProblem } from '../setup.ts'
+import type { TaskUsage } from '../app/usage.ts'
 import { Button, Icon, InfoTip, Modal, StateDot, type DotState, type IconName } from './controls.tsx'
 import { inlines, linkify, markdownBlocks, type Inline } from './markdown.ts'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
@@ -88,6 +89,28 @@ export function ConfirmButton({ label, title, message, onConfirm, variant = 'gho
       </>} />
   </>
 }
+export function UsageButton({ load }: { load: () => Promise<TaskUsage> }) {
+  const { t } = usePanel()
+  const [usage, setUsage] = useState<TaskUsage>()
+  const request = useAction(async () => setUsage(await load()))
+  const number = (value: number | null) => value === null ? t('usageUnreported') : value.toLocaleString(t('lang'))
+  return <>
+    <Button variant="ghost" size="sm" disabled={request.busy} onClick={() => { void request.run() }}>{t('modelUsage')}</Button>
+    <Modal open={!!usage} onClose={() => setUsage(undefined)} title={t('modelUsage')} closeLabel={t('close')}>
+      {usage && <KeyValues rows={[
+        [t('usageCalls'), number(usage.calls)],
+        [t('usageInput'), number(usage.inputTokens)],
+        [t('usageRead'), number(usage.cacheReadTokens)],
+        [t('usageWrite'), number(usage.cacheWriteTokens)],
+        [t('usageOutput'), number(usage.outputTokens)],
+        [t('usageCost'), usage.estimatedUsd === null ? t('usageUnavailable')
+          : usage.estimatedUsd.toLocaleString(t('lang'), { style: 'currency', currency: 'USD', maximumFractionDigits: 5 })],
+      ]} />}
+      {usage?.partial && <Hint>{t('usagePartial')}</Hint>}
+    </Modal>
+  </>
+}
+
 export function SessionButton({ sessionId, label,
   variant = 'ghost' }: { sessionId: string; label?: string; variant?: 'ghost' | 'outline' }) {
   const { t, openSession, notify } = usePanel()

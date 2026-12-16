@@ -25,6 +25,7 @@ export interface Api {
   'PUT applications/:id': { body: { value: import('./applications/types.ts').ApplicationConfig; revision: number; transfer?: boolean }; response: import('./applications/types.ts').Application }
   'GET applications/:id/tasks': { response: import('./applications/types.ts').ApplicationTask[] }
   'GET applications/:id/tasks/:taskId': { response: import('./applications/types.ts').ApplicationTask }
+  'GET applications/:id/tasks/:taskId/usage': { response: import('./usage.ts').TaskUsage }
   'POST applications/:id/tasks/:taskId/retry': { response: import('./applications/types.ts').ApplicationTask }
   'POST applications/:id/tasks/:taskId/stop': { response: import('./applications/types.ts').ApplicationTask }
   'GET memory': { query?: MemoryBrowse; response: MemoryPage & { health: MemoryHealth } }
@@ -53,6 +54,7 @@ export interface Api {
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
+  'GET tickets/:id/usage': { response: import('./usage.ts').TaskUsage }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }

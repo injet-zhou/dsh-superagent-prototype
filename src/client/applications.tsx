@@ -7,7 +7,7 @@ import { Button, DisclosureRow, Dot, Icon, Input, Modal, Switch, Tag, type DotSt
 import { Field, Fields, ModelField, SourceField, SwitchRow } from './settings-kit.tsx'
 import { useAction, usePanel } from './provider.tsx'
 import { healthText, localized, readableMarkers, valueLabel, type T } from './text.ts'
-import { ConfirmButton, Hint, LoadState, Section, SessionButton, StageMark, When } from './widgets.tsx'
+import { ConfirmButton, Hint, LoadState, Section, SessionButton, StageMark, UsageButton, When } from './widgets.tsx'
 
 const channels = ['feishu', 'discord', 'wecom'] as const
 type Channel = typeof channels[number]
@@ -143,6 +143,7 @@ function ApplicationTaskRow({ task, repositories }: { task: ApplicationTask; rep
             : <span className="dt-trigger-text">{readableMarkers(t, task.trigger.text)}</span>}
         </div>
         <div className="dt-ticket-actions">
+          <UsageButton load={() => call('GET applications/:id/tasks/:taskId/usage', { id: task.applicationId, taskId: task.id })} />
           <SessionButton sessionId={task.sessionId} label={t('applicationSession')} />
           {task.state === 'blocked' && <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />}
             disabled={retry.busy} onClick={() => { void retry.run() }}>{t('retry')}</Button>}

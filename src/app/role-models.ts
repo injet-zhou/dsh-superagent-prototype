@@ -12,9 +12,22 @@ export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<
 }
 
 /** Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact. */
-export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null): Promise<void> {
-  if (!model) return
+export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null, routing = false): Promise<void> {
+  if (!model && !routing) return
   if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
+  if (routing && !model?.reasoningEffort) {
+    const defaults = ctx.get('agentDefaultModel') as { currentSelection(): ModelSelection } | undefined
+    const route = model ?? defaults?.currentSelection()
+    if (route) {
+      // Failure to discover a cheaper effort must not prevent the router from starting.
+      const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
+      const efforts = info?.reasoning?.efforts ?? []
+      const low = efforts.findIndex(e => e.id === 'low')
+      const effort = route.reasoningEffort ?? info?.reasoning?.defaultEffort
+      if (low >= 0 && (!effort || efforts.findIndex(e => e.id === effort) > low)) model = { ...route, reasoningEffort: 'low' }
+    }
+  }
+  if (!model) return
   const selected = await resolveRoleModel(ctx, model)
   // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
   agent.session.append('model/selection', selected)

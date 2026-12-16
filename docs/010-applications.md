@@ -7,7 +7,7 @@ An application connects related repositories behind one chat entry point. Someon
 1. Connect the application's repositories as usual. Keep each repository's existing account, execution prepare command and permissions.
 2. Open **Superagent → Repositories → Applications → Add application**. Enter its name and select the related repositories.
 3. Enable Feishu, Discord or WeCom and configure its bot and explicit groups/channels. Applications do not receive private messages or mentions from unlisted groups.
-4. Optionally select the diagnosis model. An empty model uses the DSH default.
+4. Optionally select the diagnosis model. An empty model uses the DSH default. New diagnosis and repository routing Sessions prefer `low` reasoning effort when supported. Explicit role effort, lower defaults, existing Session selections, Workers and reviewers keep their settings.
 
 A group/channel belongs to one application or one repository. To move an existing repository group, select **Move selected chats from repositories to this application** when saving. Finish or stop its existing repository tasks first. The transfer removes that explicit subscription from the repository and records a durable recovery journal before assigning it to the application. Other application subscriptions cannot be taken over this way. Shared Feishu/WeCom bots still require explicit chat lists and the same CLI/secret paths.
 
@@ -26,6 +26,12 @@ There is at most one current child per repository. An investigation that reports
 Repository Workers retain their account environments, worktrees, PR tracking and local limits. Diagnosis turns share the global automatic-dispatch limit, including installations without extra repository entries. Waiting for a person or child does not hold a diagnosis slot. Workers report to the coordinator; their handoffs have no application chat reply channels. The coordinator sends brief, idempotent replies with the existing Source adapters. Delivery failures are retried separately from diagnosis.
 
 Stopping a request stops its current children. Disabling an application stops active requests and keeps their history. Change repository or chat associations only after stopping active application requests. A repository referenced by an application must be unlinked before removal. Startup resumes interrupted diagnoses and incomplete handoffs; unavailable repositories block their own work without changing the target.
+
+### Coordinator updates and retries
+
+The first delivery includes the linked repositories and requests. Later deliveries contain new messages and changed child results, questions and pull request status. The coordinator retains its own Session history. File read logs, delivery receipts and full Ticket histories stay in storage.
+
+A turn that ends without reporting or dispatching work waits for new input, a child update or **Retry**. A launch or delivery exception allows two more attempts after 10 and 20 seconds. A new request or child result resets that limit. Outgoing chat replies retry independently.
 
 ## Management API and upgrades
 

@@ -293,13 +293,34 @@ Open the URL printed by the CLI, then choose **Superagent** in the sidebar.
 
 ### Hourly check
 
-Create the hourly check in the DeepSeek Harness profile you normally use, not in `superagent`. It must keep running when the agent service is down. Ask an agent in that profile to create an hourly schedule using this prompt, with the checkout path filled in:
+Run `scripts/dsh-superagent check` as the service owner from cron or a system timer. It makes no model calls. It exits silently on health or intentional stop. For a stopped or unreachable service it attempts one graceful recovery under the service lock. Component errors (exit 2) and missing setup (exit 3) require operator attention and do not trigger a restart.
 
-```text
-Check dsh-superagent: run `scripts/dsh-superagent --profile superagent status` in <checkout>. Exit 0: do nothing and say nothing. Exit 2: do not restart; tell me each part under `errors` with its detail, unless you already told me about the same ones. Exit 3: do not restart; tell me what `setup` says setup needs, unless you already told me. If it reports manually_stopped: true, leave it stopped. Otherwise (exit 1) run `scripts/dsh-superagent --profile superagent --respect-stop restart`, which exits the same way: 0 means it recovered, so say nothing; 2 and 3 are reported as above; if it exits 1 or fails otherwise, read the newest .artifacts/dsh-superagent-superagent-*.log and the Troubleshooting section of docs/006-deployment.md, fix what you can, and tell me what was wrong and what you did.
+Add one entry to the owner's crontab. Replace the checkout and binary paths with stable absolute paths for this installation. Include Node, DSH, tmux and the account CLIs on the timer's PATH. Preserve the service's `DSH_HOME` and profile if customized.
+
+```cron
+0 * * * * cd /path/to/dsh-superagent-prototype && PATH=/path/to/node/bin:/usr/local/bin:/usr/bin:/bin scripts/dsh-superagent check
 ```
 
-`--respect-stop` preserves a paused recovery state for `start`, `restart` and `update`. `stop` and `update` write the marker; `start` clears it. `restart` writes no marker, so the check can recover a restart whose shutdown timed out.
+Route nonzero exits to the operator's alerting system. Keep `status` output private because it includes the login URL. Verify the command under the timer's environment and confirm the first scheduled run, then disable the previous DSH hourly schedule for this service. Updating the checkout alone leaves existing schedules active.
+
+For optional model diagnosis, replace the timer's `check` command with a wrapper like this one. It assumes the headless profile has a configured permission preset called `read-only` with the read-only sandbox. It starts a fresh Session only on failure and preserves the check's exit code for alerts.
+
+```sh
+#!/bin/sh
+scripts/dsh-superagent check && exit 0
+code=$?
+dsh --profile headless --permission-mode read-only --approval-policy never \
+  "The dsh-superagent check exited with code $code. Read docs/006-deployment.md and suggest the next diagnostic step. Do not inspect credentials, logs or login URLs." || true
+exit "$code"
+```
+
+`--respect-stop` preserves a paused recovery state for `start`, `restart` and `update`. `check` always respects it. `stop` and `update` write the marker. `start` clears it.
+
+### Task usage
+
+Open **Model usage** on a Ticket or application task to read the saved Session records on demand. The corresponding endpoints are `GET tickets/:id/usage` and `GET applications/:id/tasks/:taskId/usage`. A Ticket includes its Worker and independent review attempts. An application includes the coordinator and its investigation and fix Tickets. Shared repository routers and unrelated scheduled Sessions are excluded.
+
+Counts cover recorded responses and compaction summaries. Uncached input, cache reads, cache writes and output are separate. Unreported cache writes show as unavailable. The reference estimate uses the pi-ai 1.5.2 OpenCode Go catalog for `deepseek-v4.1-flash` ($0.15 per million uncached input tokens, $0.003 for cache reads and $0.60 for output). Actual charges depend on the provider and plan. Incomplete histories, separately billed writes and other models have no estimate.
 
 ## Settings
 

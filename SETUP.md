@@ -55,7 +55,7 @@ Ask in this order, one per message, following the flow of work in [docs/001-doma
 Do not ask about values with a good default; list them in the plan instead:
 
 - profile `superagent`, a copy of DSH's Web profile kept apart from the profile the operator works in, so it restarts without closing their Sessions; port `3082`; state directory `<home>/.dsh/state/superagent` as an absolute path;
-- an hourly check from the operator's own profile, which repairs dsh-superagent when it is not running;
+- an hourly system timer running `scripts/dsh-superagent check` as the operator, with no routine model calls;
 - branch prefix `agent/`;
 - accept mode `observe`, which records proactive work without doing it, and the default rules and prompt sections;
 - with Feishu: the bot reads only mentions, and direct messages are on.
@@ -73,7 +73,7 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 
 ## 5. Verify and hand over
 
-`scripts/dsh-superagent status` exits 0 with no setup problem. If you run in the operator's own DSH profile, create the hourly check of the Hourly check section of `docs/006-deployment.md` with your schedule tool; otherwise give the operator its prompt to schedule there. Then send one message, under 300 words:
+`scripts/dsh-superagent status` exits 0 with no setup problem. Follow [Hourly check](docs/006-deployment.md#hourly-check) to install and verify the operator's system timer. Replace any earlier agent-based check for this service once the timer works. Then send one message, under 300 words.
 
 - The panel URL, and that the **Superagent** entry in the sidebar is where to look.
 - How to try it: from an account on the allowed list, comment `@<agent login> <request>` on an issue in the repository. A Ticket appears on the overview within about a minute.

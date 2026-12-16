@@ -32,6 +32,7 @@ import type { MemoryService } from './memory/service.ts'
 import { MemoryBrowse, MemoryId, MemoryReview } from './memory/types.ts'
 import { MemoryConflict } from './memory/store.ts'
 import { ApplicationInvalid, ApplicationMissing } from './applications/service.ts'
+import { taskUsage, ticketSessions } from './usage.ts'
 
 export interface HttpHost {
   applications?: () => import('./applications/service.ts').Applications | undefined
@@ -164,7 +165,7 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'memory']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
-function routes(runtime: HttpHost, catalog: () => ApiResponse<'GET repositories'>): Routes {
+function routes(ctx: Context, runtime: HttpHost, catalog: () => ApiResponse<'GET repositories'>): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
@@ -181,6 +182,7 @@ function routes(runtime: HttpHost, catalog: () => ApiResponse<'GET repositories'
     },
     'GET applications/:id/tasks': ({ params }) => apps().listTasks(params.id),
     'GET applications/:id/tasks/:taskId': ({ params }) => apps().task(params.id, params.taskId),
+    'GET applications/:id/tasks/:taskId/usage': ({ params }) => taskUsage(ctx, apps().taskSessions(params.id, params.taskId)),
     'POST applications/:id/tasks/:taskId/retry': ({ params }) => apps().retry(params.id, params.taskId),
     'POST applications/:id/tasks/:taskId/stop': ({ params }) => apps().stop(params.id, params.taskId),
     'GET memory': ({ query }) => memory().browse(MemoryBrowse.parse(query)),
@@ -239,6 +241,7 @@ function routes(runtime: HttpHost, catalog: () => ApiResponse<'GET repositories'
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
+    'GET tickets/:id/usage': ({ params }) => taskUsage(ctx, ticketSessions(store, ticket(params.id))),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
@@ -313,7 +316,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost,
       + (runtime.applications?.()?.runningIds().length ?? 0), maxWorkers: primary.maxWorkers } : undefined
     return entries.map(entry => ({ ...entry, ...globalLoad ? { globalLoad } : {} }))
   }
-  const table = routes(runtime, catalog)
+  const table = routes(ctx, runtime, catalog)
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
@@ -328,7 +331,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost,
         if (entry && !entry.host) throw new RouteError(503, entry.error ?? 'Repository is still initializing')
         const selected = entry?.host ?? runtime
         if (req.method !== 'GET' && selected.repositoryHealth?.runtime?.state === 'starting') throw new RouteError(503, 'Repository setup is still running; retry after it finishes')
-        const route = match(selected === runtime ? table : routes(selected, catalog), req.method ?? 'GET', path.split('/'))
+        const route = match(selected === runtime ? table : routes(ctx, selected, catalog), req.method ?? 'GET', path.split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
         json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))

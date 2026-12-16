@@ -355,6 +355,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/effects.ts` | Effects |
 | `src/app/reviews.ts` | Independent ReviewRun scheduling, isolated snapshots, revision checks, publication and worker feedback |
 | `src/app/review-types.ts` | Durable ReviewRun records and structured result validation |
+| `src/app/usage.ts` | On-demand model usage and cost estimates from task, Worker and review Session events |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/settings.ts` | Settings |

@@ -26,6 +26,8 @@ export interface ApplicationTask {
   state: 'queued' | 'investigating' | 'waiting' | 'working' | 'ready' | 'blocked' | 'stopped';
   createdAt: string; updatedAt: string; version: number;
   deliveredVersion?: number;
+  /** Only advance after the coordinator's message has been durably queued. */
+  delivered?: { messages: number; children: Record<string, string> }
   retryAt?: number; failures?: number;
   deliveryError?: string; deliveryRetryAt?: number;
   messages: Trigger[]; children: ApplicationChild[]; summary: string; error?: string;

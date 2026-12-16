@@ -1,7 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Applications, type ApplicationsHost } from '../src/app/applications/service.ts'
 import { ApplicationSchema, type ApplicationTask } from '../src/app/applications/types.ts'
+import { taskUsage } from '../src/app/usage.ts'
 import { WorkerSlots } from '../src/executor/dsh.ts'
+import { KV } from '../src/kv.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { startRuntime, feishu, MEMBER, type Host } from './fixtures/host.ts'
 import type { SourceHost } from '../src/sources/host.ts'
@@ -490,6 +492,127 @@ it('uses the model’s repository-specific title and worktree name for the worke
   expect(fixture!.controller.rename).toHaveBeenCalledWith({ sessionId: `worker-${child.ticketId}`, title: dispatch.title })
 })
 
+it('does not poll the model after a turn without a report, and accepts a manual retry', async () => {
+  const { apps, trigger } = await setup()
+  apps.receive('shop', trigger())
+  await apps.tick()
+  const task = apps.listTasks('shop')[0]!
+  fixture!.agents.get(task.sessionId)!.status = 'idle'
+  await vi.waitFor(() => expect(apps.runningIds()).toEqual([]))
+  const blocked = apps.task('shop', task.id)
+  expect(blocked).toMatchObject({ state: 'blocked', version: task.version })
+  expect(blocked.retryAt).toBeUndefined()
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000)
+  await apps.tick(); await apps.tick()
+  expect(fixture!.relays(task.sessionId)).toHaveLength(1)
+  apps.retry('shop', task.id)
+  await apps.tick()
+  expect(fixture!.relays(task.sessionId)[1]).toEqual({ task: { version: task.version + 1, messages: [] }, children: [], resume: true })
+})
+
+it('waits for a free slot without spending the launch retry budget', async () => {
+  const { apps, trigger, host } = await setup()
+  for (const id of ['a', 'b', 'c']) host.slots.reserve(id, 'launch')
+  apps.receive('shop', trigger())
+  await apps.tick()
+  const task = apps.listTasks('shop')[0]!
+  expect(task.state).toBe('queued')
+  expect(task.failures).toBeUndefined()
+  host.slots.free('a')
+  await apps.tick()
+  expect(fixture!.relays(task.sessionId)).toHaveLength(1)
+})
+
+it('backs off and stops after three launch failures until a real message arrives', async () => {
+  const { apps, trigger } = await setup()
+  apps.receive('shop', trigger())
+  const task = apps.listTasks('shop')[0]!
+  const resolve = vi.spyOn(fixture!.controller, 'resolveAgent').mockClear().mockRejectedValue(new Error('offline'))
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  for (const delay of [10_000, 20_000, 0]) {
+    await apps.tick()
+    const failed = apps.task('shop', task.id)
+    expect(failed.retryAt).toBe(delay ? Date.now() + delay : undefined)
+    await apps.tick()
+    clock.mockReturnValue(Date.now() + delay)
+  }
+  expect(resolve).toHaveBeenCalledTimes(3)
+  resolve.mockImplementation(fixture!.resolveDefault)
+  const reply = trigger('a2', 'More information')
+  reply.threads = task.trigger.threads
+  apps.receive('shop', reply)
+  await apps.tick()
+  expect(apps.task('shop', task.id).failures).toBeUndefined()
+  expect(fixture!.relays(task.sessionId)).toMatchObject([{ task: { messages: [task.trigger, reply] } }])
+})
+
+it('sends only changed child results and omits stored snapshots and input history', async () => {
+  const { apps, trigger, runtime } = await setup()
+  apps.receive('shop', trigger())
+  await apps.tick()
+  const task = apps.listTasks('shop')[0]!
+  const child = apps.dispatch(task, 'default', 'Reproduce the checkout error', 'investigate')
+  fixture!.agents.get(task.sessionId)!.status = 'idle'
+  await vi.waitFor(() => expect(apps.runningIds()).toEqual([]))
+  await apps.tick()
+  expect(fixture!.relays(task.sessionId)).toHaveLength(1)
+  runtime.engine.report(child.ticketId, { state: 'ready', summary: 'Reproduced checkout timeout' })
+  await apps.tick()
+  const update = fixture!.relays(task.sessionId)[1] as { children: { ticket: object }[] }
+  expect(update).toMatchObject({ task: { messages: [] }, children: [{ repositoryId: 'default',
+    ticket: { assignments: [{ report: { summary: 'Reproduced checkout timeout' } }] } }] })
+  expect(update.children[0]!.ticket).not.toHaveProperty('inputs')
+  expect(JSON.stringify(update)).not.toContain(task.trigger.text)
+  expect(JSON.stringify(update)).not.toContain('observed')
+})
+
+it('counts the coordinator, earlier investigation, fix and all review attempts without opening unrelated sessions', async () => {
+  const { apps, trigger, runtime } = await setup()
+  apps.receive('shop', trigger())
+  const task = apps.listTasks('shop')[0]!
+  const investigation = apps.dispatch(task, 'default', 'Reproduce checkout', 'investigate')
+  runtime.engine.report(investigation.ticketId, { state: 'ready', summary: 'Reproduced' })
+  const fix = apps.dispatch(apps.task('shop', task.id), 'default', 'Fix checkout', 'fix')
+  runtime.store.set(KV.reviews.run('one'), { id: 'one', attempt: 2, ticketId: fix.ticketId } as never)
+  await runtime.idle()
+  const read = vi.spyOn(fixture!.ctx.sessionPersistence, 'open').mockClear().mockImplementation(async () => ({
+    read: async (offset: number) => ({ events: offset ? [] : [{ type: 'assistant/message', data: {
+      usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 500, totalTokens: 620 },
+      message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } } } }] }),
+    [Symbol.asyncDispose]: async () => {},
+  }) as never)
+  const path = `applications/shop/tasks/${task.id}/usage`
+  const result = await fixture!.api('GET', path)
+  expect(result).toMatchObject({ status: 200, body: { calls: 5, inputTokens: 500, outputTokens: 100, cacheReadTokens: 2500,
+    cacheWriteTokens: null, partial: false } })
+  expect(result.body.estimatedUsd).toBeCloseTo(0.0001425, 9)
+  expect(read.mock.calls.map(([id]) => id).sort()).toEqual([task.sessionId, `worker-${investigation.ticketId}`, `worker-${fix.ticketId}`,
+    'reviewer-one-1', 'reviewer-one-2'].sort())
+  expect((await fixture!.api('GET', `tickets/${fix.ticketId}/usage`)).body.calls).toBe(3)
+  expect((await fixture!.api('GET', 'tickets/unknown/usage')).status).toBe(404)
+  expect((await fixture!.api('GET', path.replace('/shop/', '/other/'))).status).toBe(404)
+})
+
+it('skips inherited events, counts compaction once and withholds estimates for writes or missing sessions', async () => {
+  const { runtime } = await setup()
+  await runtime.idle()
+  const source = { provider: 'opencode-go', model: 'deepseek-v4.1-flash' }
+  const events = [
+    { type: 'assistant/message', data: { message: { source }, usage: { inputTokens: 900, outputTokens: 100 } } },
+    { type: 'compaction/summary', data: { ...source, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 25 } } },
+    { type: 'assistant/message', data: { message: { source }, usage: { inputTokens: 30, outputTokens: 7, cacheWriteTokens: 13 } } },
+  ]
+  vi.spyOn(fixture!.ctx.sessionPersistence, 'open').mockImplementation(async id => {
+    if (id === 'missing') throw new Error('Session unavailable')
+    return { inheritedEventCount: 1, read: async (offset: number) => ({ events: events.slice(offset, offset + 1) }),
+      [Symbol.asyncDispose]: async () => {} } as never
+  })
+  expect(await taskUsage(fixture!.ctx, ['shared', 'shared'])).toEqual({ calls: 2, inputTokens: 40, outputTokens: 12,
+    cacheReadTokens: 25, cacheWriteTokens: 13, partial: false, estimatedUsd: null })
+  events.pop()
+  expect(await taskUsage(fixture!.ctx, ['shared', 'missing'])).toMatchObject({ calls: 1, partial: true, estimatedUsd: null })
+})
+
 it.each(['waiting', 'working', 'ready', 'blocked'] as const)('keeps a mid-turn follow-up queued after an older %s report', async state => {
   const { apps, trigger } = await setup()
   apps.receive('shop', trigger())
@@ -507,7 +630,9 @@ it.each(['waiting', 'working', 'ready', 'blocked'] as const)('keeps a mid-turn f
   const prompts = fixture!.relays(task.sessionId) as { task: ApplicationTask }[]
   expect(prompts).toHaveLength(2)
   expect(prompts[1]!.task.version).toBe(task.version + 1)
-  expect(prompts[1]!.task.messages.at(-1)).toEqual(followup)
+  expect(prompts[1]!.task.messages).toEqual([followup])
+  expect(prompts[1]!.task).not.toHaveProperty('reads')
+  expect(prompts[1]!.task).not.toHaveProperty('notifications')
   await fixture!.runTool(task.sessionId, 'application_report', { state: 'waiting', summary: 'Current input received.' })
   expect(apps.task('shop', task.id).state).toBe('waiting')
 })
@@ -655,4 +780,5 @@ it('restores an interrupted diagnosis and reuses its persisted session after res
   expect(restored.version).toBeGreaterThan(before.version)
   await apps.tick()
   expect(apps.runningIds()).toEqual([before.id])
+  expect(fixture!.relays(before.sessionId).at(-1)).toMatchObject({ task: { messages: [] }, resume: true })
 })

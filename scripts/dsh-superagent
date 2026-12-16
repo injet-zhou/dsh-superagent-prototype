@@ -7,6 +7,7 @@ and 3 when it runs and waits for setup. A restart fixes neither 2 nor 3: they ne
 """
 
 import argparse
+from contextlib import redirect_stdout
 import fcntl
 import json
 import os
@@ -174,6 +175,27 @@ def status(args):
     return outcome(pids, current)
 
 
+def check(args):
+    """Run one unattended check. Keep login URLs out of cron output, even during recovery."""
+    if stopped(args.profile):
+        return 0
+    pids = processes(args.profile)
+    current = state(health_url(args, pids)) if pids else None
+    code = outcome(pids, current)
+    if code == 1:
+        if not shutil.which('dsh') or not shutil.which('tmux'):
+            raise RuntimeError('Recovery requires both dsh and tmux on PATH.')
+        with open(os.devnull, 'w') as sink, redirect_stdout(sink):
+            if pids:
+                stop(args, intentional=False)
+            code = start(args)
+    if code == PART_ERROR:
+        print('A service component needs attention. Run scripts/dsh-superagent status.', file=sys.stderr)
+    if code == SETUP_WAITS:
+        print('Service setup is incomplete. Run scripts/dsh-superagent status.', file=sys.stderr)
+    return code
+
+
 def stop(args, intentional=True):
     """Stop the service gracefully, recording a manual stop marker when `intentional` is True."""
     pids = processes(args.profile)
@@ -291,7 +313,7 @@ def update(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['start', 'stop', 'restart', 'status', 'update', 'url'])
+    parser.add_argument('action', choices=['start', 'stop', 'restart', 'status', 'check', 'update', 'url'])
     parser.add_argument('--profile', default=os.environ.get('DSH_SUPERAGENT_PROFILE') or 'superagent',
                         help='DSH profile that loads dsh-superagent; its tmux session is dsh-<profile>.')
     parser.add_argument('--url', default=os.environ.get('DSH_SUPERAGENT_URL') or None,
@@ -315,6 +337,8 @@ def main():
         if args.respect_stop and args.action in ('start', 'restart', 'update') and stopped(args.profile):
             print('Intentional stop is active; automatic recovery skipped.')
             return 0
+        if args.action == 'check':
+            return check(args)
         if args.action == 'status':
             return status(args)
         if args.action == 'url':

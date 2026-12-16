@@ -40,6 +40,18 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
   expect(server.settings).toMatchObject({ paused: true, executor: { maxWorkers: 4 } })
 })
 
+it('loads usage on demand and distinguishes unreported writes from zero', async () => {
+  await mount()
+  await click('修复回归')
+  expect(server.requests.some(request => request.path.endsWith('/usage'))).toBe(false)
+  await click(zh.modelUsage)
+  expect(server.requests.filter(request => request.path === 'tickets/t1/usage')).toHaveLength(1)
+  const dialog = document.querySelector('[role="dialog"]')!.textContent
+  expect(dialog).toContain('120,000')
+  expect(dialog).toContain(zh.usageUnreported)
+  expect(dialog).toContain('0.00861')
+})
+
 it('stops an open Ticket from its page after confirmation', async () => {
   await mount()
   await click('修复回归')

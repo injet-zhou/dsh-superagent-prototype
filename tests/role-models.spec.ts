@@ -11,7 +11,8 @@ async function fixture() {
   const ctx = new Context(); contexts.push(ctx); await ctx.plugin(SystemPrompt)
   const resolve = vi.fn(async value => value)
   const flush = vi.fn(async () => {})
-  ctx.reflect.provide('llm', { resolveCallConfig: resolve })
+  const info = vi.fn(async () => ({ reasoning: { efforts: ['off', 'low', 'high'].map(id => ({ id })) } }))
+  ctx.reflect.provide('llm', { resolveCallConfig: resolve, resolveModelInfo: info })
   ctx.reflect.provide('sessionPersistence', { flush })
   const session = Session.create(SessionId('role-model'))
   const agent = { ctx, session } as Agent
@@ -19,8 +20,18 @@ async function fixture() {
   installModelSelection(ctx, host)
   const request = () => agentEvents(ctx, agent).waterfall('agent/request', { turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ provider: 'seed', model: 'seed' }))
   const record = (selection: ModelSelection) => { const event = session.append('request/header', { header: { config: selection }, reason: 'initial' }); ctx.emit('session/event', session, event) }
-  return { ctx, agent, host, resolve, flush, request, record }
+  return { ctx, agent, host, resolve, flush, request, record, info }
 }
+it.each(['high', 'off', 'unsupported', 'explicit', 'worker'])('lowers only implicit routing effort when supported (%s)', async mode => {
+  const { ctx, agent, host, request, info } = await fixture()
+  if (mode === 'off') Object.defineProperty(host, 'current', { value: { ...host.current, reasoningEffort: 'off' } })
+  ctx.reflect.provide('agentDefaultModel', { currentSelection: () => host.current })
+  if (mode === 'unsupported') info.mockResolvedValue({ reasoning: { efforts: [] } })
+  await initializeRoleModel(ctx, agent, mode === 'explicit' ? { provider: 'host', model: 'default', reasoningEffort: 'high' } : null, mode !== 'worker')
+  await ctx.systemPrompt.assemble()
+  expect((await request()).reasoningEffort).toBe(mode === 'high' ? 'low' : mode === 'off' ? 'off' : 'high')
+  if (mode === 'worker' || mode === 'explicit') expect(info).not.toHaveBeenCalled()
+})
 it('keeps prompt variables and initial routing on the role model without saving the host default', async () => {
   const { ctx, agent, request, record, flush } = await fixture()
   await initializeRoleModel(ctx, agent, { provider: 'worker-provider', model: 'worker-model' })

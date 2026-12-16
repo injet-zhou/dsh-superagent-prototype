@@ -96,6 +96,34 @@ function upgrade() {
   return { git, previous, revision }
 }
 
+it('checks healthy and manually stopped services silently without launching anything', async () => {
+  const url = await answering(READY, true)
+  processes(service(sleeper()))
+  expect(await run('check', '--url', url)).toEqual({ code: 0, stdout: '', stderr: '' })
+  processes()
+  writeFileSync(join(control('superagent'), 'manually-stopped'), 'paused')
+  expect(await run('check')).toEqual({ code: 0, stdout: '', stderr: '' })
+  expect(existsSync(join(root, 'tmux.log'))).toBe(false)
+})
+
+it('recovers a missing service without printing the browser login URL', async () => {
+  const url = await answering()
+  const pid = sleeper()
+  started(service(pid))
+  writeFileSync(join(root, 'pane'), String(pid))
+  writeFileSync(join(root, 'published-url'), url + '/?token=private')
+  expect(await run('check', '--url', url, '--timeout', '3')).toEqual({ code: 0, stdout: '', stderr: '' })
+  expect(existsSync(join(root, 'launched'))).toBe(true)
+})
+
+it.each([2, 3])('leaves a running service with exit %s alone during an unattended check', async code => {
+  const url = await answering({ health: { ...READY.health, github: { state: 'error' } },
+    setup: { problem: code === 3 ? { detail: 'setup required' } : null } }, true)
+  processes(service(sleeper()))
+  expect(await run('check', '--url', url)).toMatchObject({ code, stdout: '', stderr: expect.stringContaining('status') })
+  expect(existsSync(join(root, 'tmux.log'))).toBe(false)
+})
+
 it('prints the authenticated URL on start, status, and url, including for an already running instance', async () => {
   const url = await answering()
   const published = 'https://agent.example.test/?token=fixture-launch-token'

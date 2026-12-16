@@ -302,6 +302,8 @@ const page = <T>(items: T[]) => ({ items, total: items.length, next_offset: null
 const ticketOf = (id: string) =>
   [...server.tickets.open, ...server.person, ...server.tickets.ended].find(ticket => ticket.id === id) ?? server.ticketDetails[id]
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
+const usage = { calls: 12, inputTokens: 15000, cacheReadTokens: 120000, cacheWriteTokens: null,
+  outputTokens: 10000, estimatedUsd: 0.00861, partial: false }
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET applications': { answer: () => server.applications },
@@ -318,6 +320,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.applications[index] = app; return app
   } },
   'GET applications/:id/tasks': { answer: ({ params }) => server.applicationTasks.filter(task => task.applicationId === params.id) },
+  'GET applications/:id/tasks/:taskId/usage': { answer: () => usage },
+  'GET tickets/:id/usage': { answer: () => usage },
   'GET applications/:id/tasks/:taskId': { answer: ({ params }) => server.applicationTasks.find(task => task.id === params.taskId && task.applicationId === params.id) ?? refuse(404, 'Task not found') },
   'POST applications/:id/tasks/:taskId/retry': { answer: ({ params }) => {
     const task = server.applicationTasks.find(task => task.id === params.taskId && task.applicationId === params.id)
