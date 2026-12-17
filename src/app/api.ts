@@ -58,10 +58,22 @@ export interface Api {
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
-  'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
+  'GET credentials': { query?: { kind?: import('../infra/credentials.ts').CredentialKind }; response: import('../infra/credentials.ts').CredentialMeta[] }
+  'POST credentials': { body: import('../infra/credentials.ts').CredentialSaveInput; response: import('../infra/credentials.ts').CredentialMeta }
+  'DELETE credentials/:id': { response: { deleted: boolean } }
+  'PUT settings/batch': { body: { items: { block: string; value: unknown; revision: number }[] }; response: { saved: boolean; revisions: Record<string, number>; policy_changed: boolean; restarting: boolean; reloaded: boolean; reload_error?: string } }
+  'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean; reloaded?: boolean; reload_error?: string } }
+  'POST sources/:id/check': { body: { config?: unknown }; response: import('../sources/kind.ts').SourceCheckResult }
+  'POST sources/:id/discover': { body: { config?: unknown }; response: import('../sources/kind.ts').SourceDiscoverResult }
+  'GET sources/wecom/pairing': { response: import('../infra/wecom-pairing.ts').WecomPairingSnapshot | null }
+  'POST sources/wecom/pairing/start': { body: { config?: unknown; ttlMs?: number }; response: import('../infra/wecom-pairing.ts').WecomPairingSnapshot }
+  'POST sources/wecom/pairing/stop': { response: { stopped: boolean } }
+  'POST policy/simulate': { body: import('./simulator.ts').SimulateInput; response: import('./simulator.ts').SimulationResult }
+  'GET policy/recent-filtered': { query?: { limit?: number }; response: import('./simulator.ts').RecentFilteredTrigger[] }
+  'GET setup/readiness': { response: import('./readiness.ts').ReadinessChecklist }
   'GET policy/history': { response: HistoryView }
   'POST policy-sync/:id': { response: { policy: unknown } }
-  'POST setup/check': { response: { restarting: true } }
+  'POST setup/check': { response: { restarting: boolean } }
   'GET models': { response: ModelCatalog }
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }

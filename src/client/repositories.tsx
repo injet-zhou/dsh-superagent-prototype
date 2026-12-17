@@ -142,7 +142,7 @@ export function ManagementPanel({ view, entries, error, form, scope, configurati
       throw new Error(t('repositorySaveRefused'))
     }
     setAdding(false); setRemoving(undefined); setPending(target)
-    notify(t('savedRestarting')); restart()
+    notify(t('repositoryUpdated'))
     void reload()
   })
   const invalid = id === 'default' ? t('repositoryIdReserved') : id && !/^[a-z][a-z0-9-]{0,47}$/.test(id) ? t('repositoryIdInvalid')

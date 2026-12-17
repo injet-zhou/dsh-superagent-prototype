@@ -22,10 +22,11 @@ it('points an invalid Gitea instance URL at Source settings instead of reporting
 it('saves a Gitea provider, instance and isolated CLI in the existing repository Source', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
+  const repository = all('.dt-card')[1]!
   await click(find('Gitea', '[role="tab"]'))
   await type(field<HTMLInputElement>('Gitea / GitLab 实例地址'), 'https://git.example.test/code')
+  await click([...repository.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
   await type(field<HTMLInputElement>('智能体的仓库 CLI'), '/srv/agent/bin/agent-gitea')
-  const repository = all('.dt-card')[1]!
   await act(async () => { repository.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
   await settle()
   expect(server.settings.sources.github?.config).toMatchObject({ provider: 'gitea', baseUrl: 'https://git.example.test/code',
@@ -35,11 +36,12 @@ it('saves a Gitea provider, instance and isolated CLI in the existing repository
 it('saves a self-managed GitLab instance and subgroup project in the repository Source', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
+  const repository = all('.dt-card')[1]!
   await click(find('GitLab（自部署）', '[role="tab"]'))
   await type(field<HTMLInputElement>('Gitea / GitLab 实例地址'), 'https://gitlab.example.test/code')
   await type(field<HTMLInputElement>('监听的仓库'), 'group/subgroup/project')
+  await click([...repository.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
   await type(field<HTMLInputElement>('智能体的仓库 CLI'), '/srv/agent/bin/agent-gitlab')
-  const repository = all('.dt-card')[1]!
   await act(async () => { repository.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
   await settle()
   expect(server.settings.sources.github?.config).toMatchObject({ provider: 'gitlab', baseUrl: 'https://gitlab.example.test/code',
@@ -132,28 +134,29 @@ it('renders each Source\'s settings from its kind\'s fields and saves one Source
   expect(server.revisions['source:github']).toBe(6)
 })
 
-it('shows the account each CLI signs in as, and keeps a saved CLI on screen while dsh-superagent restarts', async () => {
+it('shows the account each CLI signs in as, and keeps a saved CLI on screen while dsh-superagent applies the change', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
   const github = all('.dt-card')[1]!
-  expect(github.textContent).toContain('当前账号 @agent-bot')
+  const feishu = all('.dt-card')[0]!
   const labels = () => [...github.querySelectorAll('label')].map(label => label.textContent)
-  expect(labels()).toEqual(['代码托管平台', 'Gitea / GitLab 实例地址', '监听的仓库', '智能体的仓库 CLI'])
+  expect(labels()).toEqual([zh.managedCredential, '代码托管平台', 'Gitea / GitLab 实例地址', '监听的仓库'])
   expect(field<HTMLInputElement>('监听的仓库').value).toBe('acme/widgets')
+  await click([...github.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
+  expect(github.textContent).toContain('当前账号 @agent-bot')
+  expect(labels()).toEqual([zh.managedCredential, '代码托管平台', 'Gitea / GitLab 实例地址', '监听的仓库', 'Gitea / GitLab 提交邮箱', '智能体的仓库 CLI', '轮询间隔 / 秒', '连续失败几次后报告异常'])
   // A fact describes the saved value, so an edited CLI shows none until it is saved.
   await type(field<HTMLInputElement>('智能体的仓库 CLI'), 'gh-other')
   expect(github.textContent).not.toContain('当前账号 @agent-bot')
   await click(zh.discard)
   expect(github.textContent).toContain('当前账号 @agent-bot')
-  await click([...github.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes('高级'))!)
-  expect(labels()).toEqual(['代码托管平台', 'Gitea / GitLab 实例地址', '监听的仓库', '智能体的仓库 CLI', 'Gitea / GitLab 提交邮箱', '轮询间隔 / 秒', '连续失败几次后报告异常'])
-  expect(all('.dt-card')[0]!.textContent).toContain('当前机器人 Widgets Bot')
+  await click([...feishu.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
+  expect(feishu.textContent).toContain('当前机器人 Widgets Bot')
   await type(field<HTMLInputElement>('智能体的仓库 CLI'), '/opt/bin/gh-agent')
-  expect(github.textContent).toContain('保存会重启 dsh-superagent：2 个进行中的派工会中断，并带恢复说明重新开始。')
   await act(async () => { github.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
   expect(server.settings.sources.github!.config).toMatchObject({ cli: '/opt/bin/gh-agent' })
   expect(text()).toContain(zh.savedRestarting)
-  // The saved value stays, and the card's fields are disabled, until the saved revision returns with the restarted dsh-superagent.
+  // The saved value stays, and the card's fields are disabled, until the saved revision returns.
   expect(field<HTMLInputElement>('智能体的仓库 CLI').value).toBe('/opt/bin/gh-agent')
   expect(field('智能体的仓库 CLI').matches(':disabled')).toBe(true)
   expect(sessionStorage.getItem('dsh-superagent/draft/master/source:github')).toBeNull()
@@ -251,6 +254,7 @@ it('shows a refused Source save with the output of the tool that failed on its o
   await click(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const feishu = all('.dt-card')[0]!
+  await click([...feishu.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
   await type(field<HTMLInputElement>('机器人的 lark-cli'), 'lark-broken')
   await act(async () => { feishu.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
   expect(feishu.querySelector('.dt-savebar [role="alert"]')?.textContent).toBe('机器人的 lark-cli 不可用。\nlark-cli: app secret missing')
@@ -309,8 +313,9 @@ it('reads the settings again as soon as dsh-superagent answers after a save rest
   onTestFinished(() => { vi.useRealTimers() })
   at({ page: 'settings', query: { group: 'source' } })
   await mount()
-  await type(field<HTMLInputElement>('智能体的仓库 CLI'), '/opt/bin/gh-agent')
   const github = all('.dt-card')[1]!
+  await click([...github.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
+  await type(field<HTMLInputElement>('智能体的仓库 CLI'), '/opt/bin/gh-agent')
   await act(async () => { github.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
   expect(field('智能体的仓库 CLI').matches(':disabled')).toBe(true)
   // dsh-superagent restarts: DSH answers with empty 404s, then it answers again.
@@ -334,6 +339,7 @@ it('shows the Discord bot setup problem and saves its token path and optional pr
   await click(tab(zh['tab.settings']))
   const card = document.getElementById('dt-source-discord')!
   expect(card.textContent).toContain('Discord')
+  await click([...card.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
   await type(field<HTMLInputElement>('Bot Token 文件'), '/srv/agent/new-discord.json')
   await type(field<HTMLInputElement>('代理地址（可选）'), 'http://127.0.0.1:7890')
   await act(async () => { card.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
@@ -342,8 +348,10 @@ it('shows the Discord bot setup problem and saves its token path and optional pr
   expect(server.settings.sources.discord?.config.proxyUrl).toBe('http://127.0.0.1:7890')
   expect(server.requests.some(request => request.path === 'settings/source:discord' && request.method === 'PUT')).toBe(true)
   await remount()
+  const cardAfter = document.getElementById('dt-source-discord')!
+  await click([...cardAfter.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
   await type(field<HTMLInputElement>('代理地址（可选）'), '')
-  await act(async () => { document.getElementById('dt-source-discord')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+  await act(async () => { cardAfter.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
   await settle()
   expect(server.settings.sources.discord?.config.proxyUrl).toBe('')
 })

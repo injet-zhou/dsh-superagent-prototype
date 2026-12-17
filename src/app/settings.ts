@@ -10,7 +10,7 @@ import type { SourceRegistry } from '../sources/registry.ts'
 import { resolveRoleModel } from './role-models.ts'
 import { changedPaths, settingsNotice } from './notices.ts'
 import type { Sessions } from './sessions.ts'
-import { setupChanged, type Setup } from './setup.ts'
+import { changedSetupSources, setupChanged, type Setup } from './setup.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 
@@ -73,7 +73,9 @@ export interface SettingsHost {
   /** Source host passed to source kinds' policy syncs and label refreshes. */
   readonly sourceHost: SourceHost
   /** Setup state, account/command checks, and restart trigger when setup-read fields change. */
-  readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
+  readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'> & { readonly problem?: Setup['problem'] }
+  /** Optional zero-downtime in-place setup & source reload handler; falls back to `setup.restart()` when absent. */
+  reloadSetup?(changedSources?: readonly string[]): Promise<boolean>
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
   validateSettings?(settings: SettingsValue): void
@@ -179,17 +181,21 @@ export class Settings {
     const settings = rules.merge(old, parsed, id)
     if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
       const delivery = await sessions.delivery(`settings:${block}`)
-      return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
+      return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, reloaded: false, reload_error: undefined as string | undefined, context_delivery: delivery }
     }
-    const restarting = setupChanged(old, settings) || !this.host.setup.configured()
+    const needsReload = setupChanged(old, settings) || !this.host.setup.configured()
+    const changedSources = changedSetupSources(old, settings)
+    const restarting = needsReload && !this.host.reloadSetup
     const before = policyVersion(old), after = policyVersion(settings)
     const scope = (version: SettingsValue) => ({
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
     const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope)
     const notified = [...effects.keys()]
+    let committedRevision = 0
     store.atomic(() => {
       this.host.validateSettings?.(SettingsSchema.parse(settings))
       store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
+      committedRevision = store.blockRevision(block)
       if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
       if (before !== after) engine.policyChanged(before, after, effects)
     })
@@ -198,11 +204,119 @@ export class Settings {
     const blocked = settings.executor.blockedCommands
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
     if (changed) await this.host.setup.blockCommands(blocked)
+    let reloaded = false
+    let reloadError: string | undefined
+    if (needsReload && this.host.reloadSetup) {
+      reloaded = await this.host.reloadSetup(changedSources.length ? changedSources : undefined)
+      if (!reloaded) reloadError = this.host.setup.problem?.detail ?? 'Reload failed'
+    }
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     if (restarting) this.host.setup.restart()
-    else this.host.requestPass()
-    return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
+    else if (!needsReload || reloaded) this.host.requestPass()
+    return {
+      saved: true,
+      revision: committedRevision,
+      policy_changed: before !== after,
+      restarting,
+      reloaded,
+      ...(reloadError ? { reload_error: reloadError } : {}),
+      context_delivery: delivery,
+    }
+  }
+  /**
+   * Atomically validates and saves multiple settings blocks (e.g. `source:<id>` + `policy`) in one SQLite savepoint.
+   * Rolls back completely if any block has a stale revision, fails validation, or violates repository isolation.
+   */
+  async saveBatch(items: readonly { block: SettingsBlock; value: unknown; revision: number }[], origin: SettingsOrigin) {
+    if (!items.length) throw new UserError('unknownBlock', { block: '' })
+    const { store, sources, engine, sessions } = this.host
+    const seen = new Set<string>()
+    for (const item of items) {
+      if (seen.has(item.block)) throw new UserError('unknownBlock', { block: item.block })
+      seen.add(item.block)
+      if (item.revision !== store.blockRevision(item.block)) throw new SettingsConflict('Settings changed. Reload before saving.')
+    }
+    const current = store.settings()
+    const parsedItems: { block: SettingsBlock; id: string; rules: Block; parsed: unknown }[] = []
+    let candidate = current
+    for (const item of items) {
+      const id = item.block.startsWith('source:') ? item.block.slice(7) : item.block
+      const kind = item.block.startsWith('source:') ? 'source' : item.block
+      if (!(kind in BLOCKS)) throw new UserError('unknownBlock', { block: item.block })
+      const rules = BLOCKS[kind as keyof typeof BLOCKS]
+      if (kind === 'source' && !sources.kind(id)) throw new UserError('sourceNotInstalled', { source: id })
+      const parsed = rules.parse(item.value, sources, id)
+      const next = rules.merge(candidate, parsed, id)
+      rules.guard?.(candidate, next, origin)
+      candidate = next
+      parsedItems.push({ block: item.block, id, rules, parsed })
+    }
+    for (const { block } of parsedItems) {
+      const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : block === 'memory' ? candidate.memory.analyzerModel : null
+      const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : block === 'memory' ? current.memory.analyzerModel : null
+      if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
+        try { await resolveRoleModel(this.host.context, model) }
+        catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+      }
+    }
+    for (const { block } of parsedItems) {
+      if (block.startsWith('source:') && setupChanged(current, candidate)) {
+        await this.host.setup.checkAccounts(block, candidate)
+      }
+    }
+    for (const item of items) {
+      if (item.revision !== store.blockRevision(item.block)) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
+    }
+    const old = store.settings()
+    let combined = old
+    for (const { id, rules, parsed } of parsedItems) combined = rules.merge(combined, parsed, id)
+    const validated = SettingsSchema.parse(combined)
+    if (JSON.stringify(validated) === JSON.stringify(old)) {
+      return { saved: true, revisions: Object.fromEntries(items.map(item => [item.block, store.blockRevision(item.block)])), policy_changed: false, restarting: false, reloaded: false }
+    }
+    const needsReload = setupChanged(old, validated) || !this.host.setup.configured()
+    const changedSources = changedSetupSources(old, validated)
+    const restarting = needsReload && !this.host.reloadSetup
+    const before = policyVersion(old), after = policyVersion(validated)
+    const scope = (version: SettingsValue) => ({
+      scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
+    const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, validated, scope)
+    const notified = [...effects.keys()]
+    let committedRevisions: Record<string, number> = {}
+    store.atomic(() => {
+      this.host.validateSettings?.(validated)
+      let step = old
+      for (const { block, id, rules, parsed } of parsedItems) {
+        const next = SettingsSchema.parse(rules.merge(step, parsed, id))
+        if (JSON.stringify(next) === JSON.stringify(step)) continue
+        const stepBefore = policyVersion(step), stepAfter = policyVersion(next)
+        store.saveSettings(next, { source: origin, block, policyVersion: stepAfter, policyChanged: stepBefore !== stepAfter, notified: stepBefore !== stepAfter ? notified : [] })
+        if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(step, next)))
+        step = next
+      }
+      committedRevisions = Object.fromEntries(items.map(item => [item.block, store.blockRevision(item.block)]))
+      if (before !== after) engine.policyChanged(before, after, effects)
+    })
+    this.host.settingsChanged?.(store.settings())
+    const blocked = validated.executor.blockedCommands
+    if (blocked.join(' ') !== old.executor.blockedCommands.join(' ')) await this.host.setup.blockCommands(blocked)
+    let reloaded = false
+    let reloadError: string | undefined
+    if (needsReload && this.host.reloadSetup) {
+      reloaded = await this.host.reloadSetup(changedSources.length ? changedSources : undefined)
+      if (!reloaded) reloadError = this.host.setup.problem?.detail ?? 'Reload failed'
+    }
+    if (restarting) this.host.setup.restart()
+    else if (!needsReload || reloaded) this.host.requestPass()
+    return {
+      saved: true,
+      revisions: committedRevisions,
+      policy_changed: before !== after,
+      restarting,
+      reloaded,
+      ...(reloadError ? { reload_error: reloadError } : {}),
+    }
   }
   /**
    * Pauses or resumes processing (new evaluations, worker dispatch, and channel delivery, while Sources continue recording

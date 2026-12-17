@@ -7,11 +7,16 @@ import { delimiter } from 'node:path'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 
+import type { CredentialStore } from '../infra/credentials.ts'
+
 export interface SetupHost {
   readonly context: Context
   readonly machine: Machine
   readonly lifetime: AbortSignal
+  readonly credentials?: CredentialStore
   restart(): void
+  /** Optional zero-downtime in-place reload handler; falls back to `restart()` when absent. */
+  reload?(): Promise<boolean>
 }
 
 const setupFields = (settings: Settings) =>
@@ -23,9 +28,23 @@ const setupFields = (settings: Settings) =>
   }))
 export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after)
 
+/** Returns the source IDs whose setup-relevant fields changed between `before` and `after`. */
+export function changedSetupSources(before: Settings, after: Settings): string[] {
+  return Object.entries(SETUP_FIELDS).flatMap(([id, keys]) => {
+    const snap = (settings: Settings) => {
+      if (id !== 'github' && settings.sources[id]?.enabled === false) return JSON.stringify([false])
+      const config: Record<string, unknown> = id === 'github' ? GithubAccountsSchema.parse(settings.sources[id]?.config ?? {}) : settings.sources[id]?.config ?? {}
+      return JSON.stringify(keys.map(key => config[key] ?? ''))
+    }
+    return snap(before) === snap(after) ? [] : [id]
+  })
+}
+
 /**
- * Resolves the target repository, GitHub account, and optional Feishu bot by probing CLIs, then writes and applies the isolated git and shim environment used by worker processes.
- * `Runtime` runs it at startup to gate orchestration readiness, while `Settings` uses it to validate account changes, update blocked command shims, and schedule restarts.
+ * Resolves the target repository, GitHub account, and optional Feishu/Discord/WeCom bots by probing CLIs/credentials,
+ * then writes and applies the isolated git and shim environment used by worker processes.
+ * `Runtime` runs it at startup to gate orchestration readiness, while `Settings` uses it to validate account changes,
+ * update blocked command shims, and trigger zero-downtime reloads.
  */
 export class Setup {
   private resolved?: Deployment
@@ -50,32 +69,42 @@ export class Setup {
     if (!this.resolved) throw new Error(`dsh-superagent is waiting for setup: ${this.problem?.detail ?? 'setup has not run'}`)
     return this.resolved
   }
-  configured(): boolean { return this.resolved !== undefined }
+  configured(): boolean { return this.resolved !== undefined && !this.problem }
   /** Resolve deployment accounts and apply the worker environment, recording `SetupError` failures in `problem`/`feishuProblem` and rethrowing unexpected errors. */
   async run(settings: Settings): Promise<boolean> {
+    this.problem = undefined
+    this.feishuProblem = undefined
+    this.discordProblem = undefined
+    this.wecomProblem = undefined
     try { this.resolved = await this.resolve(settings); return true }
     catch (error) {
       if (!(error instanceof SetupError)) throw error
+      this.resolved = undefined
       this.problem = error.problem
       return false
     }
   }
-  /** Trigger a restart to re-run setup, refusing if setup and optional bots are already healthy so running assignments are not interrupted. */
+  /** Reloads deployment accounts and worker shims in place without restarting the plugin or interrupting other repositories. */
+  async reload(settings: Settings): Promise<boolean> {
+    return this.run(settings)
+  }
+  /** Trigger an in-place reload (or fallback restart) to re-run setup, refusing if setup and optional bots are already healthy. */
   check(): void {
-    if (this.configured() && !this.feishuProblem && !this.discordProblem && !this.wecomProblem) throw new UserError('setupComplete')
-    this.restart()
+    if (this.configured() && !this.problem && !this.feishuProblem && !this.discordProblem && !this.wecomProblem) throw new UserError('setupComplete')
+    if (this.host.reload) void this.host.reload()
+    else this.restart()
   }
   /** Defer the restart to the next macrotask so the current HTTP or tool caller receives its response first. */
   restart(): void { setTimeout(this.host.restart, 0) }
-  /** Verify account CLIs for a modified source block before saving, ignoring setup errors belonging to other blocks. */
+  /** Verify account CLIs or managed credentials for a modified source block before saving, ignoring setup errors belonging to other blocks. */
   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
-    const { machine } = this.host
+    const { machine, credentials } = this.host
     if ((block === 'source:feishu' || block === 'source:discord' || block === 'source:wecom') && settings.sources[block.slice(7)]?.enabled === false) return
     let check: Promise<unknown>
-    if (block === 'source:discord') check = resolveDiscordBot(settings.sources.discord?.config, this.host.lifetime)
-    else if (block === 'source:wecom') check = resolveWecomBot(settings.sources.wecom?.config)
-    else if (block === 'source:feishu') check = resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
-    else check = resolveDeployment(machine, settings.sources.github?.config, this.probe())
+    if (block === 'source:discord') check = resolveDiscordBot(settings.sources.discord?.config, this.host.lifetime, credentials)
+    else if (block === 'source:wecom') check = resolveWecomBot(settings.sources.wecom?.config, credentials)
+    else if (block === 'source:feishu') check = resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe(), undefined, credentials)
+    else check = resolveDeployment(machine, settings.sources.github?.config, this.probe(), undefined, credentials)
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
   }
   async blockCommands(blocked: readonly string[]): Promise<void> {
@@ -83,29 +112,29 @@ export class Setup {
   }
   restore(): void { this.restoreEnvironment?.(); this.restoreEnvironment = undefined }
   /** Probes CLIs the way worker shells run them, using `stateDir` as `cwd` since it exists even before the repository clone is valid. */
-  private probe() {
+  probe() {
     const { context, machine, lifetime } = this.host
     if (machine.scopedEnvironment) return (argv: string[]) => runAsWorker(context.subprocess, argv, machine.stateDir,
       AbortSignal.any([lifetime, AbortSignal.timeout(60_000)]), this.commandEnvironment)
     return workerProbe(context.subprocess, machine.stateDir, machine.stateDir, lifetime)
   }
   private async resolve(settings: Settings): Promise<Deployment> {
-    const { context, machine, lifetime } = this.host
+    const { context, machine, lifetime, credentials } = this.host
     const probe = this.probe()
-    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe)
-    const feishu = settings.sources.feishu?.enabled === false ? undefined : await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
+    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe, undefined, credentials)
+    const feishu = settings.sources.feishu?.enabled === false ? undefined : await resolveFeishuBot(machine, settings.sources.feishu?.config, probe, undefined, credentials).catch((error: unknown) => {
       if (!(error instanceof SetupError)) throw error
       this.feishuProblem = error.problem
       context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
       return undefined
     })
-    const discord = settings.sources.discord?.enabled === false ? undefined : await resolveDiscordBot(settings.sources.discord?.config, lifetime).catch((error: unknown) => {
+    const discord = settings.sources.discord?.enabled === false ? undefined : await resolveDiscordBot(settings.sources.discord?.config, lifetime, credentials).catch((error: unknown) => {
       if (!(error instanceof SetupError)) throw error
       this.discordProblem = error.problem
       context.logger.warn('dsh-superagent leaves Discord out: %s', error.message)
       return undefined
     })
-    const wecom = settings.sources.wecom?.enabled === false ? undefined : await resolveWecomBot(settings.sources.wecom?.config).catch((error: unknown) => {
+    const wecom = settings.sources.wecom?.enabled === false ? undefined : await resolveWecomBot(settings.sources.wecom?.config, credentials).catch((error: unknown) => {
       if (!(error instanceof SetupError)) throw error
       this.wecomProblem = error.problem
       context.logger.warn('dsh-superagent leaves WeCom out: %s', error.message)
@@ -114,10 +143,12 @@ export class Setup {
     const resolved = { ...deployment, ...(feishu ? { feishu } : {}), ...(discord ? { discord } : {}), ...(wecom ? { wecom } : {}) }
     const machineProblem = (error: unknown): never => {
       if (error instanceof SetupError) throw error
-      throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new SetupError('environmentFailed', { output: credentials ? credentials.redactSync(detail) : detail })
     }
     await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
-    if (!machine.scopedEnvironment) this.restoreEnvironment = applyEnvironment(this.variables, machine.stateDir, this.path)
+    // Reloads rewrite the same worker files. Keep the environment snapshot from before the first setup.
+    if (!machine.scopedEnvironment) this.restoreEnvironment ??= applyEnvironment(this.variables, machine.stateDir, this.path)
     await verifyEnvironment(resolved, context.subprocess, lifetime, machine.scopedEnvironment ? this.executionEnvironment : undefined).catch((error: unknown) => {
       this.restore()
       machineProblem(error)

@@ -35,7 +35,11 @@ function context() {
   const describe = vi.fn(() => [])
   const ctx = {
     subprocess: { spawn: vi.fn(), resolveExecutable: vi.fn(), spawnTerminal: vi.fn() },
-    isolate: vi.fn(() => ({ plugin: async (plugin: { apply: (child: unknown) => Promise<void> }) => plugin.apply({ effect: vi.fn() }) })),
+    isolate: vi.fn(() => ({ plugin: (plugin: { apply: (child: unknown) => void }) => {
+      let dispose!: () => Promise<void>
+      plugin.apply({ effect: (start: () => () => Promise<void>) => { dispose = start() } })
+      return { dispose }
+    } })),
     on: vi.fn((name: string, handler: (paths: readonly (readonly string[])[]) => void) => { handlers.set(name, handler) }),
     inject: vi.fn((_services: string[], callback: (child: unknown) => void) => { callback({ effect: (effect: () => unknown) => effect(), settings: { configure } }) }),
     effect: vi.fn(),
@@ -59,23 +63,21 @@ it('reads a limit DSH commits a new value of without a restart, and asks DSH to 
   expect(ctx.fiber.restart).not.toHaveBeenCalled()
 })
 
-it('restarts after repository changes and mounts the saved repository list', async () => {
+it('dynamically reconciles repository changes without restarting the plugin and mounts the saved repository list', async () => {
   const { ctx, handlers, describe } = context()
   const config = Config({ stateDir: '/srv/state' })
   await apply(ctx as never, config)
+  const primary = runtimes.at(-1)!
   const update = handlers.get('loader/volatile-update')
   expect(update).toBeDefined()
   for (const repositories of [[{ id: 'backend', name: 'Backend' }], []]) {
     commit(config.repositories, repositories)
     ctx.fiber.restart.mockClear(); describe.mockClear()
     update!([['repositories'], ['promptMaxChars']])
-    expect(ctx.fiber.restart).toHaveBeenCalledTimes(1)
-    await Promise.resolve()
-    expect(describe).toHaveBeenCalledTimes(1)
-    const before = runtimes.length
-    await apply(ctx as never, config)
-    expect(runtimes[before]!.options.repositories!().map(entry => entry.id))
-      .toEqual(['default', ...repositories.map(entry => entry.id)])
+    await vi.waitFor(() => { expect(describe).toHaveBeenCalledTimes(1) })
+    expect(ctx.fiber.restart).not.toHaveBeenCalled()
+    expect(ctx.logger.error).not.toHaveBeenCalled()
+    expect(primary.options.repositories!().map(entry => entry.id)).toEqual(['default', ...repositories.map(entry => entry.id)])
   }
 })
 
@@ -110,17 +112,13 @@ it('keeps the DSH settings response available when configuration persistence out
     owner = ctx
     await apply(ctx, config)
   } }, entry.options.config)
-  const stopped = Promise.withResolvers<void>()
-  const stop = vi.spyOn(runtimes.at(-1)!, 'stop').mockImplementation(() => stopped.promise)
+  const primary = runtimes.at(-1)!
+  const stop = vi.spyOn(primary, 'stop')
   const repositories = [{ id: 'backend', name: 'Backend' }]
-  let saved = false
-  const saving = settings.mutate('superagent', [{ op: 'set', path: ['repositories'], value: repositories }], settings.describe()[0]!.revision)
-    .then(() => { saved = true; return settings.describe()[0] })
-  try {
-    await vi.waitFor(() => { expect(stop).toHaveBeenCalled() })
-    expect(saved).toBe(false)
-  } finally { stopped.resolve() }
-  expect((await saving)?.value).toMatchObject({ repositories })
+  await settings.mutate('superagent', [{ op: 'set', path: ['repositories'], value: repositories }], settings.describe()[0]!.revision)
+  expect(settings.describe()[0]!.value).toMatchObject({ repositories })
+  expect(primary.options.repositories!().map(entry => entry.id)).toEqual(['default', 'backend'])
+  expect(stop).not.toHaveBeenCalled()
 })
 
 it('asks DSH to read its settings entry again once a restart it started finished', async () => {

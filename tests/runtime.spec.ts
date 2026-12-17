@@ -90,6 +90,10 @@ const OTHER = () => join(directory, 'other-gh')
 const BOT = () => join(directory, 'lark-bot')
 const HELPERS = 'git config -z --show-origin --get-all credential.https://github.com.helper'
 const SCOPED = 'git config -z --show-scope --get-regexp ^(credential\\..*|http\\..*extraheader)$'
+function mockGitHelper(cli: string) {
+  answers[HELPERS] = `file:${workerGitConfig(directory)}\0${credentialHelper(cli)}\0`
+  answers[SCOPED] = `global\0credential.helper\n\0global\0credential.https://github.com.helper\n${credentialHelper(cli)}\0`
+}
 const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
   // Strip leading `env` and `KEY=VALUE` arguments before looking up the command response.
   const argv = [...spec.argv]
@@ -154,9 +158,8 @@ beforeEach(async () => {
     [`${BOT()} auth status`]: JSON.stringify({ appId: 'cli_bot', brand: 'feishu', identities: { bot: { status: 'ready' } } }),
     [`${BOT()} config strict-mode`]: 'strict-mode: bot (source: profile)',
     [`${BOT()} api GET /open-apis/bot/v3/info --as bot --format ndjson`]: '{"bot":{"open_id":"ou_bot"},"code":0,"msg":"ok"}',
-    [HELPERS]: `file:${workerGitConfig(directory)}\0${credentialHelper(AGENT())}\0`,
-    [SCOPED]: `global\0credential.helper\n\0global\0credential.https://github.com.helper\n${credentialHelper(AGENT())}\0`,
   }
+  mockGitHelper(AGENT())
   const ctx = new Context()
   agents = new Map()
   tools = new Map()
@@ -856,10 +859,9 @@ it('waits for setup without the agent\'s GitHub CLI: the panel works, and nothin
   const revision = next.store.get<number>('settings-revision')
   expect(await next.settings.save('policy', next.store.settings().policy, next.store.blockRevision('policy'), 'panel')).toMatchObject({ saved: true, restarting: false })
   expect(next.store.get<number>('settings-revision')).toBe(revision)
-  expect(await next.settings.save('policy', { ...next.store.settings().policy, rules: [] }, next.store.blockRevision('policy'), 'panel')).toMatchObject({ saved: true, restarting: true })
-  await vi.waitFor(() => expect(restarts).toHaveBeenCalledTimes(1))
-  next.checkSetup()
-  await vi.waitFor(() => expect(restarts).toHaveBeenCalledTimes(2))
+  expect(await next.settings.save('policy', { ...next.store.settings().policy, rules: [] }, next.store.blockRevision('policy'), 'panel')).toMatchObject({ saved: true, restarting: false })
+  expect(restarts).toHaveBeenCalledTimes(0)
+  expect(next.checkSetup()).toEqual({ restarting: false })
 })
 
 it('reports each setup problem where the operator fixes it, and checks the agent CLI the way worker shells run it', async () => {
@@ -909,11 +911,13 @@ it('checks only the account a Source save changes, so a problem setup has elsewh
   await next.ready
   expect(next.feishuProblem).toMatchObject({ code: 'feishuUserIdentity' })
   next.sources.register(feishuKind); next.sources.register(githubKind)
-  answers[`${OTHER()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`] = '{"name":"acme/widgets","push":true}\n'
+  mockGitHelper(OTHER())
   const github = next.settings.block('source:github')
   const value = github.value as { enabled: boolean; config: Record<string, unknown> }
   expect(await next.settings.save('source:github', { ...value, config: { ...value.config, cli: OTHER() } }, github.revision, 'panel'))
-    .toMatchObject({ saved: true, restarting: true })
+    .toMatchObject({ saved: true, restarting: false, reloaded: true })
+  expect(next.deployment.github.cli).toBe(OTHER())
+  expect(next.feishuProblem?.code).toBe('feishuUserIdentity')
 })
 
 it('lets only the panel change the execution environment, since it decides what runs as a shell command and which CLIs workers reach', async () => {
@@ -928,7 +932,7 @@ it('lets only the panel change the execution environment, since it decides what 
   expectTypeOf(runtime.settings.pause).parameter(1).toEqualTypeOf<SettingsOrigin>()
 })
 
-it('checks a changed account CLI before saving it, restarts after the save, and lets only the panel change it', async () => {
+it('checks a changed account CLI before saving it, reloads it in place, and lets only the panel change it', async () => {
   const save = (config: Record<string, unknown>, origin: SettingsOrigin = 'panel') => runtime.settings.save('source:github',
     { enabled: true, config: { ...runtime.store.settings().sources.github!.config, ...config } }, runtime.store.blockRevision('source:github'), origin)
   await expect(save({ cli: OTHER() }, 'tool')).rejects.toThrow('can only be changed in the management panel')
@@ -936,21 +940,25 @@ it('checks a changed account CLI before saving it, restarts after the save, and 
   await expect(save({ cli: OTHER() })).rejects.toMatchObject({ code: 'repositoryReadOnly', values: { account: 'agent-bot' } })
   expect(restarts).not.toHaveBeenCalled()
   answers[`${OTHER()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`] = '{"name":"acme/widgets","push":true}\n'
-  expect(await save({ cli: OTHER() })).toMatchObject({ saved: true, restarting: true })
-  await vi.waitFor(() => expect(restarts).toHaveBeenCalledTimes(1))
-  // Other fields of the Source take effect without a restart.
-  expect(await save({ pollSeconds: 120 })).toMatchObject({ saved: true, restarting: false })
-  expect(restarts).toHaveBeenCalledTimes(1)
+  mockGitHelper(OTHER())
+  expect(await save({ cli: OTHER() })).toMatchObject({ saved: true, restarting: false, reloaded: true })
+  expect(runtime.deployment.github.cli).toBe(OTHER())
+  expect(restarts).toHaveBeenCalledTimes(0)
+  // Other fields of the Source take effect without a restart or reload.
+  expect(await save({ pollSeconds: 120 })).toMatchObject({ saved: true, restarting: false, reloaded: false })
+  expect(restarts).toHaveBeenCalledTimes(0)
   expect((await runtime.settings.save('executor', { ...runtime.store.settings().executor, prepare: 'true' }, runtime.store.blockRevision('executor'), 'panel')).restarting).toBe(false)
   // A save of another block during the account check is kept: the check runs first, then the save merges.
+  mockGitHelper(AGENT())
   const pending = save({ cli: AGENT() })
   await runtime.settings.save('policy', { ...runtime.store.settings().policy, rules: [] }, runtime.store.blockRevision('policy'), 'panel')
-  await pending
+  expect(await pending).toMatchObject({ saved: true, restarting: false, reloaded: true })
+  expect(runtime.deployment.github.cli).toBe(AGENT())
   expect(runtime.store.settings().policy.rules).toEqual([])
   expect(runtime.store.settings().sources.github!.config).toMatchObject({ cli: AGENT() })
   const feishuSave = (cli: string) => runtime.settings.save('source:feishu', { enabled: true, config: { ...runtime.store.settings().sources.feishu!.config, cli } },
     runtime.store.blockRevision('source:feishu'), 'panel')
-  expect(await feishuSave('')).toMatchObject({ restarting: true })
+  expect(await feishuSave('')).toMatchObject({ restarting: false, reloaded: true })
   answers[`${BOT()} config strict-mode`] = 'strict-mode: off (source: profile)'
   await expect(feishuSave(BOT())).rejects.toMatchObject({ code: 'feishuUserIdentity', values: { mode: 'off' } })
 })
@@ -982,8 +990,11 @@ it('runs setup again while the Feishu bot check failed, and restores the process
   await next.ready
   expect(next.configured()).toBe(true)
   expect(next.feishuProblem?.code).toBe('feishuUserIdentity')
-  next.checkSetup()
-  await vi.waitFor(() => expect(restarts).toHaveBeenCalledTimes(1))
+  answers[`${BOT()} config strict-mode`] = 'strict-mode: bot (source: profile)'
+  expect(next.checkSetup()).toEqual({ restarting: false })
+  await vi.waitFor(() => expect(next.deployment.feishu?.botId).toBe('ou_bot'))
+  expect(next.feishuProblem).toBeUndefined()
+  expect(restarts).not.toHaveBeenCalled()
   answers[HELPERS] = 'file:/home/me/.gitconfig\0!gh auth git-credential\0'
   const broken = await restart()
   await broken.ready
@@ -1041,6 +1052,7 @@ it('writes worker shims and the agent environment from the configuration only, a
   expect(process.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' })
   expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
   expect(process.env.PATH?.split(':')[0]).toBe(bin)
+  expect(await next.reloadSetup()).toBe(true)
   await next.stop()
   expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
   expect(process.env.PATH?.split(':')).not.toContain(bin)
@@ -1143,6 +1155,7 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
 })
 
 it('runs the prepare command once for a new ticket, under the execution root with the ticket\'s environment, and fails the ticket with a safe diagnostic', async () => {
+  subprocess.spawn.mockClear()
   const prepare = (command: string) => runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: command } })
   const runs = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> }).filter(spec => spec.argv[0] === 'sh')
   prepare('git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"')

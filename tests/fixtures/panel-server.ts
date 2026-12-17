@@ -416,6 +416,21 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'POST memory/consolidate': { answer: () => { server.consolidated++; return { queued: server.settings.memory.dreaming } } },
   'POST memory/rebuild': { answer: () => { server.rebuilt++; return { rebuilt: server.settings.memory.enabled } } },
+  'PUT settings/batch': { body: true, answer: ({ body }) => {
+    const revisions: Record<string, number> = {}
+    let restarting = false
+    for (const item of body.items) {
+      if (item.revision !== (server.revisions[item.block] ?? 0)) return refuse(409, 'Settings changed. Reload before saving.')
+    }
+    for (const item of body.items) {
+      const answer = ROUTES['PUT settings/:block'].answer({ params: { block: item.block }, query: {}, body: { value: item.value, revision: item.revision } })
+      if (answer instanceof Refusal) return answer
+      const resolved = answer as ApiResponse<'PUT settings/:block'>
+      revisions[item.block] = resolved.revision
+      restarting = restarting || resolved.restarting
+    }
+    return { saved: true, revisions, policy_changed: body.items.some(i => i.block === 'policy'), restarting, reloaded: true }
+  } },
   'PUT settings/:block': { body: true, answer: ({ params: { block }, body }) => {
     const source = block.startsWith('source:') ? kinds().find(kind => `source:${kind.kind}` === block) : undefined
     if (!['policy', 'eval', 'executor', 'memory'].includes(block) && !source) return block.startsWith('source:') ? refuse(404, 'Source not found')
@@ -443,6 +458,46 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.revisions[block] = (server.revisions[block] ?? 0) + 1
     return { restarting, revision: server.revisions[block] }
   } },
+  'GET credentials': { query: ['kind'], answer: () => [] },
+  'POST credentials': { body: true, answer: ({ body }) => ({
+    id: 'cred_0123456789abcdef',
+    kind: body.kind,
+    label: body.label,
+    ...('baseUrl' in body && body.baseUrl ? { baseUrl: body.baseUrl } : {}),
+    ...('botId' in body && body.botId ? { botId: body.botId } : {}),
+    ...('wsUrl' in body && body.wsUrl ? { wsUrl: body.wsUrl } : {}),
+    ...('proxyUrl' in body && body.proxyUrl ? { proxyUrl: body.proxyUrl } : {}),
+    ...('appId' in body && body.appId ? { appId: body.appId } : {}),
+    ...('brand' in body && body.brand ? { brand: body.brand } : {}),
+    createdAt: '2026-09-23T00:00:00Z',
+    updatedAt: '2026-09-23T00:00:00Z',
+  }) },
+  'DELETE credentials/:id': { answer: () => ({ deleted: true }) },
+  'POST sources/:id/check': { body: true, answer: ({ params }) => ({ ok: true, summary: `${params.id} verified`, checks: [{ id: 'auth', ok: true, label: 'Verified' }] }) },
+  'POST sources/:id/discover': { body: true, answer: () => ({ ok: true, items: [] }) },
+  'GET sources/wecom/pairing': { answer: () => null },
+  'POST sources/wecom/pairing/start': { body: true, answer: () => ({
+    id: 'pair_test', repositoryId: 'default', botId: 'bot_test', active: true,
+    startedAt: '2026-09-23T00:00:00Z', expiresAt: '2026-09-23T00:02:00Z', remainingMs: 120_000,
+    captures: (server.discovery ?? []).map(item => ({ id: item.id, chatId: item.chatId, chatType: item.chatId ? 'group' : 'single', senderId: item.userId, preview: item.preview, receivedAt: item.at })),
+  }) },
+  'POST sources/wecom/pairing/stop': { answer: () => ({ stopped: true }) },
+  'POST policy/simulate': { body: true, answer: () => ({
+    verdict: 'admitted', reasonCode: 'addressed', strength: 'explicit', via: 'addressed',
+    scope: { listened: true, observed: false }, evalMode: server.settings.eval.mode, activeRules: server.settings.policy.rules.filter(r => r.enabled).length,
+    willCallLlm: !server.settings.paused, steps: [],
+  }) },
+  'GET policy/recent-filtered': { query: ['limit'], answer: () => [] },
+  'GET setup/readiness': { answer: () => ({
+    ready: true, completed: 5, total: 5,
+    items: [
+      { id: 'repository', ok: true, detail: 'acme/widgets' },
+      { id: 'workspace', ok: true, detail: 'managed_mirror' },
+      { id: 'channel', ok: true, detail: 'github' },
+      { id: 'senders', ok: true },
+      { id: 'model', ok: true },
+    ],
+  }) },
   'GET policy/history': { answer: () => server.history },
   'POST policy-sync/:id': { answer: ({ params }) => ({ policy: server.settings.policy.sources[params.id] }) },
   'POST setup/check': { answer: () => ({ restarting: true }) },

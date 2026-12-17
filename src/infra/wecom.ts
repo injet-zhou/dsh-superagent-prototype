@@ -14,6 +14,7 @@ export interface WecomConnectionOptions {
 /** Health-bearing connection state. `retry` asks the caller to reconnect; a connection kicked by another client is not retried. */
 export interface WecomConnectionState { state: 'ready' | 'paused' | 'error'; detail: string; retry?: boolean }
 type MessageListener = (body: unknown, reply: (text: string) => Promise<void>) => void
+type MessageInterceptor = (body: unknown) => boolean
 export interface WecomConnection {
   readonly connected: boolean
   /** Connects and resolves once the robot is authenticated; rejects when it cannot authenticate in time. */
@@ -23,6 +24,8 @@ export interface WecomConnection {
   send(conversation: string, text: string): Promise<'sent' | 'gone'>
   /** Receives each robot message body and a reply bound to its callback frame; returns a disposer. */
   onMessage(listener: MessageListener): () => void
+  /** Priority message interceptor (used by `permit_join` pairing); returning `true` consumes the frame before normal listeners. */
+  onIntercept?(interceptor: MessageInterceptor): () => void
   onState(listener: (state: WecomConnectionState) => void): () => void
 }
 
@@ -47,6 +50,7 @@ class WecomTransport implements WecomConnection {
   private rejectConnect?: (error: Error) => void
   private readonly connectTimeoutMs: number
   private readonly messages = new Set<MessageListener>()
+  private readonly interceptors = new Set<MessageInterceptor>()
   private readonly states = new Set<(state: WecomConnectionState) => void>()
 
   constructor(private readonly options: WecomConnectionOptions) {
@@ -122,6 +126,9 @@ class WecomTransport implements WecomConnection {
           if (!settled) settle(new Error(detail))
         })
         client.on('message', frame => {
+          for (const interceptor of [...this.interceptors]) {
+            try { if (interceptor(frame.body)) return } catch { /* Ignore failing interceptor so normal traffic proceeds. */ }
+          }
           const reply = async (text: string) => {
             await client.replyStream(frame, generateReqId('stream'), text, true)
           }
@@ -186,6 +193,11 @@ class WecomTransport implements WecomConnection {
   onMessage(listener: MessageListener): () => void {
     this.messages.add(listener)
     return () => { this.messages.delete(listener) }
+  }
+
+  onIntercept(interceptor: MessageInterceptor): () => void {
+    this.interceptors.add(interceptor)
+    return () => { this.interceptors.delete(interceptor) }
   }
 
   onState(listener: (state: WecomConnectionState) => void): () => void {

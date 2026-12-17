@@ -1,6 +1,9 @@
 /** Application composition root and lifecycle manager for dsh-superagent. */
 import { checkWorkspace } from './onboarding.ts'
 import { executionRoot } from './execution-environment.ts'
+import { CredentialStore } from '../infra/credentials.ts'
+import { WecomPairingManager } from '../infra/wecom-pairing.ts'
+import { managedMirrorCommand, repositoryRemoteUrl } from '../workspace.ts'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -63,6 +66,8 @@ declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceH
 const now = (): string => new Date().toISOString()
 export interface RuntimeOptions {
   applications?: () => import('./applications/service.ts').Applications | undefined
+  /** Shared managed credential store across repositories. */
+  credentials?: CredentialStore
   /** Explicit host injection for offline analysis; production never borrows a Worker Session. */
   memoryAnalyzer?: MemoryAnalyzer
   repositories?: () => readonly { id: string; name: string; runtime?: Runtime; error?: string }[]
@@ -81,6 +86,8 @@ export interface RuntimeOptions {
  */
 export class Runtime extends Service implements SourceHost {
   readonly store: Store
+  readonly credentials: CredentialStore
+  readonly wecomPairing = new WecomPairingManager()
   readonly setup: Setup
   readonly prompts: Prompts
   readonly effects: Effects
@@ -104,10 +111,13 @@ export class Runtime extends Service implements SourceHost {
   private readonly sourceLinks = new TextCache(200_000)
   /** Source listeners for created Tickets; they run after the creating transaction commits and need not survive a restart. */
   private readonly ticketCreatedListeners = new Set<(ticket: Ticket) => void | Promise<void>>()
+  private readonly reloadListeners = new Set<(kinds?: readonly string[]) => void>()
+  private reloadTail: Promise<boolean> = Promise.resolve(true)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []
   private releaseLock?: () => Promise<void>
   private closingFlag = false
+  private started = false
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
@@ -127,7 +137,8 @@ export class Runtime extends Service implements SourceHost {
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
-      const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
+      const credentials = this.credentials = options.credentials ?? new CredentialStore(machine.rootStateDir ?? machine.stateDir)
+      const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, credentials, restart, reload: () => this.reloadSetup() })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
@@ -173,7 +184,7 @@ export class Runtime extends Service implements SourceHost {
         memory.publisher().rebuildIndex(); memory.refresh(); await projection.rebuild()
       } })
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
-        sourceHost: this, setup, requestPass: () => { this.passes.request() },
+        sourceHost: this, setup, reloadSetup: changed => this.reloadSetup(changed), requestPass: () => { this.passes.request() },
         settingsChanged: settings => {
           memory.analyzerAvailable(!!options.memoryAnalyzer || !!settings.memory.analyzerModel)
           if (memory.configure(settings.memory)) {
@@ -187,6 +198,12 @@ export class Runtime extends Service implements SourceHost {
         onMemoryError: () => { memory.degraded('memory_settlement_failed') },
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger), ...options.slots ? { slots: options.slots } : {},
+        defaultPrepare: () => {
+          if (!setup.configured()) return undefined
+          const dep = setup.deployment
+          const mirrorPath = join(machine.stateDir, 'mirrors', `${dep.repository.replace(/[^A-Za-z0-9_.-]+/g, '_')}.git`)
+          return managedMirrorCommand(mirrorPath, repositoryRemoteUrl(dep.repository, dep.github.provider, dep.github.baseUrl))
+        },
         ...machine.scopedEnvironment ? { executionEnvironment: () => setup.executionEnvironment } : {} })
       this.reviews = new Reviews({ context: ctx, store, effects, sessions, commands, slots: this.executor.slots, stateDir: machine.stateDir,
         repliedTo: trigger => repliedTo({ store, sources }, trigger),
@@ -275,6 +292,36 @@ export class Runtime extends Service implements SourceHost {
     const disposers = this.repositoryHosts().map(mount)
     return async () => { await Promise.all(disposers.reverse().map(dispose => dispose())) }
   }
+  onReload(listener: (kinds?: readonly string[]) => void): () => void {
+    this.reloadListeners.add(listener)
+    return () => { this.reloadListeners.delete(listener) }
+  }
+  /** Hot-reloads setup and restarts only the affected source loops in this repository without interrupting active workers or peer repositories. */
+  reloadSetup(changedSources?: readonly string[]): Promise<boolean> {
+    const run = this.reloadTail.then(async () => {
+      if (this.closing()) return false
+      const ok = await this.setup.reload(this.store.settings())
+      if (!ok) {
+        this.runtimeHealth.set({ ...health('error', 'setupPending'), at: now() })
+        return false
+      }
+      this.startupError = undefined
+      if (!this.started) {
+        await this.activateOrchestration()
+        for (const listener of this.reloadListeners) listener(undefined)
+      } else {
+        const deployment = this.setup.deployment
+        this.memory.bind(JSON.stringify([this.machine.repositoryId ?? 'default', deployment.github.provider ?? 'github',
+          deployment.github.baseUrl ?? 'https://github.com', deployment.repository.toLowerCase()]))
+        this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+        for (const listener of this.reloadListeners) listener(changedSources)
+        this.passes.request()
+      }
+      return true
+    })
+    this.reloadTail = run.catch(() => false)
+    return run
+  }
   /** Resolved deployment; throws while waiting for setup (`!configured()`). */
   get deployment(): Deployment { return this.setup.deployment }
   configured(): boolean { return !this.startupError && this.setup.configured() }
@@ -293,7 +340,7 @@ export class Runtime extends Service implements SourceHost {
     const { setup: { deployment }, sources } = this
     return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
   }
-  checkSetup(): void { if (this.startupError) this.setup.restart(); else this.setup.check() }
+  checkSetup(): { restarting: boolean } { if (this.startupError) { this.setup.restart(); return { restarting: true } } this.setup.check(); return { restarting: false } }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
@@ -313,6 +360,10 @@ export class Runtime extends Service implements SourceHost {
       return
     }
     if (this.closing()) return
+    await this.activateOrchestration()
+  }
+  private async activateOrchestration(): Promise<void> {
+    if (this.started || this.closing()) return
     const deployment = this.setup.deployment
     this.memory.bind(JSON.stringify([this.machine.repositoryId ?? 'default', deployment.github.provider ?? 'github',
       deployment.github.baseUrl ?? 'https://github.com', deployment.repository.toLowerCase()]))
@@ -334,12 +385,24 @@ export class Runtime extends Service implements SourceHost {
     this.passes.start()
     this.startupStage = 'effects.start'
     this.effects.start()
+    this.started = true
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, machine, masterId, sourceLinks, setup, passes } = this
+    const { store, sources, prompts, sessions, settings, engine, executor, machine, masterId, sourceLinks, setup, passes, credentials, wecomPairing } = this
     return { store, sources, prompts, sessions, settings, engine, executor, memory: this.memory, machine, masterId, sourceLinks,
+      credentials, wecomPairing,
+      probe: () => setup.probe(),
+      lifetime: this.lifetime,
+      peers: () => (this.options.repositories?.() ?? [])
+        .filter(entry => entry.id !== (machine.repositoryId ?? 'default') && entry.runtime)
+        .map(entry => ({ id: entry.id, settings: entry.runtime!.store.settings() })),
+      allRepositories: () => {
+        const list = this.options.repositories?.()
+        if (list?.length) return list.flatMap(entry => entry.runtime ? [{ id: entry.id, settings: entry.runtime.store.settings() }] : [])
+        return [{ id: machine.repositoryId ?? 'default', settings: store.settings() }]
+      },
       applications: this.options.applications,
       checkWorkspace: path => checkWorkspace(path, executionRoot(store.settings(), machine.stateDir), setup.deployment,
         runtime.ctx.subprocess, runtime.lifetime, setup.executionEnvironment),
@@ -349,12 +412,13 @@ export class Runtime extends Service implements SourceHost {
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get discordProblem() { return setup.discordProblem }, get wecomProblem() { return setup.wecomProblem },
       configured: () => runtime.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
-      checkSetup: () => { runtime.checkSetup() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => runtime.checkSetup(), requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
+    this.wecomPairing.stopAll()
     try {
       this.assessor.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
