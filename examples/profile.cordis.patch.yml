@@ -1,5 +1,5 @@
 # Example profile configuration ($DSH_HOME/profiles/<profile>/cordis.patch.yml).
-# Replace <placeholders> before first start; see docs/006-deployment.md.
+# Replace <placeholders> before first start. See docs/dsh-v0.3.0-rc.3.md.
 - id: webserver
   config:
     host: 127.0.0.1

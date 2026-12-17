@@ -6,6 +6,7 @@ import { WorkerSlots } from '../src/executor/dsh.ts'
 import { KV } from '../src/kv.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { startRuntime, feishu, MEMBER, type Host } from './fixtures/host.ts'
+import { toolExecution } from './fixtures/tools.ts'
 import type { SourceHost } from '../src/sources/host.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { discordKind, discordTrigger } from '../src/sources/discord.ts'
@@ -14,7 +15,11 @@ import { ticketBranch } from '../src/sources/github-pull.ts'
 import { DiscordApi, DiscordMessage } from '../src/infra/discord.ts'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { CompactionId } from '@deepseek-ai/dsh-compaction'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createAssistantMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
+import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { readHandle } from './fixtures/session.ts'
 import { deferred } from './fixtures/async.ts'
 
 let fixture: Host | undefined, apps: Applications | undefined
@@ -188,9 +193,8 @@ it('reads and dispatches within linked repositories without sender lists, and re
   expect(ticket.assignments.at(-1)!.state).toBe('running')
   expect(apps.authorized(ticket.mandate, 'default')).toBe(true)
   expect(apps.authorized(ticket.mandate, 'unknown')).toBe(false)
-  const agent = fixture!.agents.get(`worker-${child.ticketId}`) as unknown as Agent
-  const guard = vi.mocked(agent.ctx.tools.guard).mock.calls.at(-1)![0]
-  expect(guard({ name: 'bash' } as never)).toBeUndefined()
+  const agent = fixture!.ctx.agents.get(SessionId(`worker-${child.ticketId}`))!
+  expect(agent.ctx.tools.checkGuards(toolExecution('bash', {}, agent))).toBeUndefined()
   await apps.tick()
   runtime.engine.report(child.ticketId, { state: 'ready', summary: 'Checkout fixed' })
   await fixture!.runTool(task.sessionId, 'application_followup', { repositoryId: 'default', text: 'Continue the checkout fix' })
@@ -408,39 +412,37 @@ it('creates an idempotent repository ticket with the original actor and no chat 
   expect(apps.authorized(ticket.mandate, 'default')).toBe(false)
 })
 
-it.each([false, true])('selects the host native executor without presentAs (initialization failure: %s)', async fail => {
+it.each([false, true])('binds and releases the host native registry (initialization failure: %s)', async fail => {
   const { apps, trigger } = await setup()
   apps.receive('shop', trigger())
   const task = apps.listTasks('shop')[0]!
-  await fixture!.controller.create({ sessionId: task.sessionId })
-  const agent = fixture!.agents.get(task.sessionId) as unknown as Agent
-  Reflect.deleteProperty(agent.ctx.tools, 'presentAs')
-  const dispose = vi.fn()
-  const setExecutor = vi.fn((_executor: unknown) => dispose)
-  Object.assign(agent.ctx.tools, { setExecutor })
-  class NativeToolExecutor { constructor(readonly ctx: unknown) {} }
-  const load = vi.fn(async () => ({ NativeToolExecutor }))
-  fixture!.ctx.reflect.provide('loader', { import: load })
-  if (fail) vi.spyOn(agent.ctx.systemPrompt, 'section').mockImplementationOnce(() => { throw new Error('Prompt unavailable') })
+  const attempts: Agent[] = []
+  fixture!.ctx.on('agent/created', ({ agent }) => {
+    if (agent.id !== task.sessionId) return
+    attempts.push(agent)
+    if (fail && attempts.length === 1) vi.spyOn(agent.ctx.systemPrompt, 'section').mockImplementationOnce(() => { throw new Error('Prompt unavailable') })
+  }, { prepend: true })
 
   await apps.tick()
   if (fail) {
     expect(apps.task('shop', task.id)).toMatchObject({ state: 'blocked', error: 'Prompt unavailable' })
     expect(fixture!.tools.get(task.sessionId)?.size).toBe(0)
-    expect(dispose).toHaveBeenCalledOnce()
+    expect(fixture!.ctx.agents.get(SessionId(task.sessionId))).toBeUndefined()
+    const failed = attempts[0]!
+    expect(() => failed.ctx.tools.getAll(failed)).toThrow()
     apps.retry('shop', task.id)
     await apps.tick()
   }
-  expect(load).toHaveBeenCalledWith('@deepseek-ai/dsh-tool-executor-native')
-  const executor = setExecutor.mock.calls.at(-1)![0] as unknown as NativeToolExecutor
-  expect(executor).toBeInstanceOf(NativeToolExecutor)
-  expect(executor.ctx).toBe(agent.ctx)
-  expect(agent.ctx.tools.restrict).toHaveBeenCalledWith({ allow: [] })
+  const agent = fixture!.ctx.agents.get(SessionId(task.sessionId))!
+  expect(attempts).toHaveLength(fail ? 2 : 1)
+  for (const attempt of attempts) expect(attempt.ctx.tools.setRoot).toHaveBeenCalledOnce()
+  expect(agent.ctx.tools.getAll(agent).map(tool => tool.name)).toEqual([...fixture!.tools.get(task.sessionId)!.keys()])
   expect([...fixture!.tools.get(task.sessionId)!.keys()]).toEqual([
     'application_read', 'application_context', 'application_dispatch', 'application_followup', 'application_report', 'application_stop',
   ])
-  const guard = vi.mocked(agent.ctx.tools.guard).mock.calls.at(-1)![0]
-  for (const name of ['bash', 'subagent', 'run_code']) expect(guard({ name } as never)).toBe('Only application diagnosis tools are available')
+  for (const name of ['bash', 'subagent', 'run_code']) {
+    expect(agent.ctx.tools.checkGuards(toolExecution(name, {}, agent))?.reason).toBe('Only application diagnosis tools are available')
+  }
   expect(apps.task('shop', task.id).state).toBe('investigating')
 })
 
@@ -453,11 +455,11 @@ it('uses a restricted diagnosis session, releases its slot on idle, and reports 
   expect(apps.runningIds()).toEqual([task.id])
   const registered = fixture!.tools.get(task.sessionId)!
   expect([...registered.keys()]).toEqual(['application_read', 'application_context', 'application_dispatch', 'application_followup', 'application_report', 'application_stop'])
-  const agent = fixture!.agents.get(task.sessionId) as unknown as Agent
-  expect(agent.ctx.tools.presentAs).toHaveBeenCalledWith('native')
-  const guards = vi.mocked(agent.ctx.tools.guard).mock.calls.map(([guard]) => guard)
-  expect(guards.some(guard => guard({ name: 'subagent' } as never) === 'Only application diagnosis tools are available')).toBe(true)
-  expect(guards.some(guard => guard({ name: 'bash' } as never) === 'Only application diagnosis tools are available')).toBe(true)
+  const agent = fixture!.ctx.agents.get(SessionId(task.sessionId))!
+  expect(agent.ctx.tools.getAll(agent).map(tool => tool.name)).toEqual([...registered.keys()])
+  for (const name of ['subagent', 'bash']) {
+    expect(agent.ctx.tools.checkGuards(toolExecution(name, {}, agent))?.reason).toBe('Only application diagnosis tools are available')
+  }
   const send = vi.spyOn(mounted.get('app')!.sources, 'send').mockResolvedValue('sent')
   await fixture!.runTool(task.sessionId, 'application_report', {
     state: 'waiting', summary: '请提供失败请求的响应。', title: '结账失败排查',
@@ -527,7 +529,7 @@ it('backs off and stops after three launch failures until a real message arrives
   const { apps, trigger } = await setup()
   apps.receive('shop', trigger())
   const task = apps.listTasks('shop')[0]!
-  const resolve = vi.spyOn(fixture!.controller, 'resolveAgent').mockClear().mockRejectedValue(new Error('offline'))
+  const resolve = fixture!.controller.resolveAgent.mockClear().mockRejectedValue(new Error('offline'))
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
   for (const delay of [10_000, 20_000, 0]) {
     await apps.tick()
@@ -537,7 +539,7 @@ it('backs off and stops after three launch failures until a real message arrives
     clock.mockReturnValue(Date.now() + delay)
   }
   expect(resolve).toHaveBeenCalledTimes(3)
-  resolve.mockImplementation(fixture!.resolveDefault)
+  resolve.mockReset()
   const reply = trigger('a2', 'More information')
   reply.threads = task.trigger.threads
   apps.receive('shop', reply)
@@ -566,6 +568,12 @@ it('sends only changed child results and omits stored snapshots and input histor
   expect(JSON.stringify(update)).not.toContain('observed')
 })
 
+const source = { provider: 'opencode-go', model: 'deepseek-v4.1-flash' }
+const response = (seq: number, usage: TokenUsage): SessionEvent<'assistant/message'> => ({
+  type: 'assistant/message', seq: SessionSeq(seq), time: seq, surfaceOp: 'append',
+  data: { turn: 1, step: seq + 1, message: createAssistantMessage({ content: [], source }), stream: [], usage },
+})
+
 it('counts the coordinator, earlier investigation, fix and all review attempts without opening unrelated sessions', async () => {
   const { apps, trigger, runtime } = await setup()
   apps.receive('shop', trigger())
@@ -575,12 +583,8 @@ it('counts the coordinator, earlier investigation, fix and all review attempts w
   const fix = apps.dispatch(apps.task('shop', task.id), 'default', 'Fix checkout', 'fix')
   runtime.store.set(KV.reviews.run('one'), { id: 'one', attempt: 2, ticketId: fix.ticketId } as never)
   await runtime.idle()
-  const read = vi.spyOn(fixture!.ctx.sessionPersistence, 'open').mockClear().mockImplementation(async () => ({
-    read: async (offset: number) => ({ events: offset ? [] : [{ type: 'assistant/message', data: {
-      usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 500, totalTokens: 620 },
-      message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } } } }] }),
-    [Symbol.asyncDispose]: async () => {},
-  }) as never)
+  const read = vi.spyOn(fixture!.ctx.sessionPersistence, 'open').mockClear().mockImplementation(async id =>
+    readHandle(id, [response(0, { inputTokens: 100, outputTokens: 20, cacheReadTokens: 500, totalTokens: 620 })]))
   const path = `applications/shop/tasks/${task.id}/usage`
   const result = await fixture!.api('GET', path)
   expect(result).toMatchObject({ status: 200, body: { calls: 5, inputTokens: 500, outputTokens: 100, cacheReadTokens: 2500,
@@ -596,16 +600,16 @@ it('counts the coordinator, earlier investigation, fix and all review attempts w
 it('skips inherited events, counts compaction once and withholds estimates for writes or missing sessions', async () => {
   const { runtime } = await setup()
   await runtime.idle()
-  const source = { provider: 'opencode-go', model: 'deepseek-v4.1-flash' }
-  const events = [
-    { type: 'assistant/message', data: { message: { source }, usage: { inputTokens: 900, outputTokens: 100 } } },
-    { type: 'compaction/summary', data: { ...source, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 25 } } },
-    { type: 'assistant/message', data: { message: { source }, usage: { inputTokens: 30, outputTokens: 7, cacheWriteTokens: 13 } } },
+  const events: SessionEvent[] = [
+    response(0, { inputTokens: 900, outputTokens: 100 }),
+    { type: 'compaction/summary', seq: SessionSeq(1), time: 1, data: { ...source, compactionId: CompactionId('summary'),
+      summary: [], shadowedRange: { start: SessionSeq(0), end: SessionSeq(0) }, shadowedSeqs: [SessionSeq(0)], shadowedTokenCount: 1000,
+      usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 25 } } },
+    response(2, { inputTokens: 30, outputTokens: 7, cacheWriteTokens: 13 }),
   ]
   vi.spyOn(fixture!.ctx.sessionPersistence, 'open').mockImplementation(async id => {
     if (id === 'missing') throw new Error('Session unavailable')
-    return { inheritedEventCount: 1, read: async (offset: number) => ({ events: events.slice(offset, offset + 1) }),
-      [Symbol.asyncDispose]: async () => {} } as never
+    return readHandle(id, events, 1, 1)
   })
   expect(await taskUsage(fixture!.ctx, ['shared', 'shared'])).toEqual({ calls: 2, inputTokens: 40, outputTokens: 12,
     cacheReadTokens: 25, cacheWriteTokens: 13, partial: false, estimatedUsd: null })

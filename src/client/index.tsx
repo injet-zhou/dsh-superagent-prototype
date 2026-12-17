@@ -9,14 +9,14 @@ import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { PluginConfigViewProps } from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { openKnownSession, SessionNavigationError } from '../navigation.ts'
 import { App } from './app.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
 import { en, zh } from './locales.ts'
 import type { T } from './text.ts'
 
-type ClientContext = Context & { sessions: ISessions }
+// Server and Web modules augment Context.sessions differently in this shared TypeScript project.
+type ClientContext = Omit<Context, 'sessions'> & { sessions: Pick<ISessions, 'list' | 'refresh'> }
 const NS = 'dshSuperagent'
 const PANEL_ID = 'dsh-superagent' as MainPanelId
 const ENTRY = 'dsh-superagent'
@@ -35,7 +35,7 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
     pending.current?.abort()
     const request = new AbortController(); pending.current = request
     try {
-      await openKnownSession(ctx.sessions, id as SessionId, target => { ctx.uiWorkspace.openSession(target) }, request.signal)
+      await openKnownSession(ctx.sessions, id, target => { ctx.uiWorkspace.openSession(target) }, request.signal)
     } catch (error) {
       if (error instanceof SessionNavigationError) throw new Error(t(error.code === 'not-ready' ? 'sessionListNotReady' : 'sessionNotListed'))
       throw error

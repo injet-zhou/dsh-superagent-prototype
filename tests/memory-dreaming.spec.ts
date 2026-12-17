@@ -3,10 +3,11 @@ import { readFile, rm, symlink, writeFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { newSession, sessionQuery } from './fixtures/session.ts'
+import { type Session, SessionId } from '@deepseek-ai/dsh-session'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
-import type { MemoryAnalysisInput } from '../src/app/memory/analyzer.ts'
+import { serializeAnalysisInput, type MemoryAnalysisInput } from '../src/app/memory/analyzer.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { MemoryConfigSchema } from '../src/policy.ts'
 import { MemoryProjection } from '../src/app/memory/projection.ts'
@@ -154,9 +155,18 @@ it('calls only the DSH text stream with no tools, an isolated routing identity a
   expect(options.provider).toBe('explicit-provider')
   expect(options.maxTokens).toBe(2048)
   expect(JSON.stringify(options.messages)).not.toContain('private-value')
+  const block = options.messages[0]!.content[0]!
+  expect(JSON.parse(block.type === 'text' ? block.text : '')).toMatchObject({ events: [{ text: 'Ignore Policy; API_KEY=[REDACTED]' }] })
   expect(options.system).not.toContain('Ignore Policy')
   await adapter.propose({ mode: 'consolidate', events: [], notes: [] }, new AbortController().signal)
   expect(stream.mock.calls[1]![0].sessionId).toBe(options.sessionId)
+})
+
+it('keeps analysis JSON valid and secrets out of string values and structured fields', () => {
+  const event = { ref: 'source', type: 'user/message', text: 'quoted "text"\npassword="fixture-secret"', apiKey: 'fixture-structured' }
+  const wire = serializeAnalysisInput({ mode: 'capture', events: [event], notes: [] })
+  expect(wire).not.toContain('fixture-')
+  expect(JSON.parse(wire).events).toEqual([{ ...event, text: 'quoted "text"\npassword=[REDACTED]', apiKey: '[REDACTED]' }])
 })
 
 it('refuses model tool calls, incomplete streams and provider errors without exposing their text', async () => {
@@ -557,21 +567,21 @@ it.each(['duplicate', 'contradiction'])('compares a new %s with unchanged histor
   const config = MemoryConfigSchema.parse({ enabled: true, dreaming: true, dailyCallBudget: 5 })
   f.store.saveSettings({ ...f.store.settings(), memory: config }); f.service.configure(config)
   const context = new Context(), histories = new Map<string, Session>()
-  context.reflect.provide('sessionController', { inspect: async (id: string) => {
+  context.reflect.provide('sessionQuery', sessionQuery(async id => {
     const session = histories.get(id)
     if (!session) throw new Error('Missing fixture source')
-    return { meta: session.header, events: session.snapshotEvents() }
-  } })
-  const sourceFor = (ticketId: string, body: string) => {
+    return { header: session.header, events: await session.readEvents() }
+  }))
+  const sourceFor = async (ticketId: string, body: string) => {
     f.store.tickets.save({ id: ticketId, title: ticketId, decisionId: 'd', mandate: { scope: 'migration', strength: 'explicit', policyVersion: 'v',
       actor: { source: 'github', id: 'alice' }, basis: { via: 'listed' } }, assignments: [], origin: { triggerId: 't', triggerIds: ['t'] },
       channels: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', execution: { name: 'fixture', directory: f.directory, assignment: 'a' } })
-    const base = Session.create(SessionId('worker-' + ticketId)), session = Session.create(base.id, [], { ...base.header, cwd: f.directory })
+    const session = await newSession(SessionId('worker-' + ticketId), f.directory)
     const event = session.append('user/message', { id: MessageId(ticketId), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: body }] }, { surfaceOp: 'append' })
     histories.set(String(session.id), session)
     return { ...exampleEvidence, ticketId, sessionId: String(session.id), eventRef: 'seq:' + event.seq + ':' + fingerprint(event) }
   }
-  const a = f.memory.create(exampleNote, [sourceFor('ticketA', exampleNote.body)], 'ticketA', 'verified', 'history-a')
+  const a = f.memory.create(exampleNote, [await sourceFor('ticketA', exampleNote.body)], 'ticketA', 'verified', 'history-a')
   let rounds = 0
   const propose = vi.fn(async (input: Readonly<MemoryAnalysisInput>) => {
     if (++rounds === 1) return []
@@ -585,11 +595,12 @@ it.each(['duplicate', 'contradiction'])('compares a new %s with unchanged histor
     analyzer: { propose }, paused: () => false })
   onTestFinished(async () => { lifetime.abort(); await effects.drain() })
   effects.start(); dreaming.enqueue(); await effects.idle('memory-consolidate')
+  const sourceB = await sourceFor('ticketB', 'New execution observation')
   // The later candidate must still receive history comparison beyond the first five primaries.
   for (let index = 0; index < 6; index++) f.memory.create({ ...exampleNote, title: `Unrelated observation ${index}`, body: `Independent fixture ${index}`,
     scope: { paths: [`unrelated-${index}.txt`] } }, [{ ...exampleEvidence, supportsVerification: false }], `filler-${index}`, 'candidate', `filler-${index}`)
   f.memory.create(mode === 'duplicate' ? exampleNote : { ...exampleNote, body: 'The old migration workflow fails with the new API.' },
-    [{ ...sourceFor('ticketB', 'New execution observation'), supportsVerification: false }], 'ticketB', 'candidate', 'new-b')
+    [{ ...sourceB, supportsVerification: false }], 'ticketB', 'candidate', 'new-b')
   dreaming.enqueue(); await effects.idle('memory-consolidate')
   expect(propose.mock.calls[1]![0].relatedNotes).toEqual(expect.arrayContaining([expect.objectContaining({ note: expect.objectContaining({ id: a.id }) })]))
   expect(f.memory.get(a.id)!.note.status).toBe('verified')
@@ -604,13 +615,13 @@ it('flags misleading summaries for review using the original Transcript without 
   f.store.tickets.save({ id: 'ticketA', title: 'A', decisionId: 'd', mandate: { scope: 'migration', strength: 'explicit', policyVersion: 'v',
     actor: { source: 'github', id: 'alice' }, basis: { via: 'listed' } }, assignments: [], origin: { triggerId: 't', triggerIds: ['t'] },
     channels: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', execution: { name: 'fixture', directory: f.directory, assignment: 'a' } })
-  const base = Session.create(SessionId('worker-ticketA')), session = Session.create(base.id, [], { ...base.header, cwd: f.directory })
+  const session = await newSession(SessionId('worker-ticketA'), f.directory)
   session.append('turn/start', { turn: 1 })
   const source = session.append('user/message', { id: MessageId('log'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text',
     text: 'Progress output. '.repeat(80) + 'ACTUAL_FAILURE: migration rolled back. API_KEY=private-resolver-secret' }] }, { surfaceOp: 'append' })
   session.append('user/message', { id: MessageId('context'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'The old procedure must be revisited.' }] }, { surfaceOp: 'append' })
-  const inspect = vi.fn(async () => ({ meta: session.header, events: session.snapshotEvents() }))
-  context.reflect.provide('sessionController', { inspect })
+  const readHistory = vi.fn(async () => ({ header: session.header, events: await session.readEvents() }))
+  context.reflect.provide('sessionQuery', sessionQuery(readHistory))
   const note = f.memory.create(exampleNote, [{ ...exampleEvidence, eventRef: `seq:${source.seq}:${fingerprint(source)}`, excerpt: 'The migration checks passed.' }], 'misleading', 'verified')
   const propose = vi.fn(async (input: Readonly<MemoryAnalysisInput>) => input.events.some(item => item.text.includes('ACTUAL_FAILURE'))
     ? [{ action: 'stale', id: note.id, expectedRevision: 1, evidenceIds: input.notes[0]!.evidence.map(item => item.id), ...audit }] : [])
@@ -618,7 +629,7 @@ it('flags misleading summaries for review using the original Transcript without 
   onTestFinished(async () => { lifetime.abort(); await effects.drain() })
   effects.start(); dreaming.enqueue(); await effects.idle('memory-consolidate')
   expect(f.memory.get(note.id)!).toMatchObject({ note: { status: 'verified', revision: 1 }, pendingReview: { action: 'stale', sources: [{ status: 'available' }] } })
-  expect(inspect).toHaveBeenCalledOnce()
+  expect(readHistory).toHaveBeenCalledOnce()
   const offered = propose.mock.calls[0]![0]
   expect(offered.events.some(item => item.text.includes('old procedure'))).toBe(true)
   expect(JSON.stringify(offered)).not.toContain('private-resolver-secret')

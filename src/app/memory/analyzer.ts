@@ -10,8 +10,11 @@ export class MemoryAnalysisFailure extends Error {
     | 'memory_output_too_large' | 'memory_model_incomplete' | 'memory_invalid_json' | 'memory_invalid_proposals'
     | 'memory_model_credentials' | 'memory_model_configuration' | 'memory_model_rate_limit') { super(code) }
 }
-/** Shared wire representation: batching and budget preflight measure exactly what the adapter sends. */
-export const serializeAnalysisInput = (input: Readonly<MemoryAnalysisInput>): string => redact(JSON.stringify(input))
+/** Redact before escaping so a trailing credential cannot consume a JSON quote. Budget checks use the same bytes. */
+export const serializeAnalysisInput = (input: Readonly<MemoryAnalysisInput>): string => JSON.stringify(input, (key, value: unknown) => {
+  if (/(?:token|secret|password|api[_-]?key)$/i.test(key)) return '[REDACTED]'
+  return typeof value === 'string' ? redact(value) : value
+})
 
 export const CaptureProposal = z.object({ action: z.literal('create'), note: NoteInput,
   evidenceRefs: z.array(z.string().regex(/^seq:\d+:[a-f0-9]{64}$/)).min(1).max(20),

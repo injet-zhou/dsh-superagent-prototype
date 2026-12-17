@@ -1,30 +1,45 @@
 // @vitest-environment jsdom
 import { act, useState, type ComponentType } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, expectTypeOf, it, onTestFinished, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { ISessions, SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ConfigPageForm } from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
 import { apply } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
+import type { T } from '../src/client/text.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import { sessionCatalog } from './fixtures/catalog.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
+// Host declarations reference client-store and api-remotes through upstream devDependencies.
+// A missing package can otherwise silently erase the return type or the mutation contract under skipLibCheck.
+expectTypeOf<ReturnType<ISessions['list']['getSnapshot']>>().toEqualTypeOf<SessionListState>()
+expectTypeOf<Parameters<ConfigPageForm['mutate']>[0][number]>().toEqualTypeOf<SettingsPathOpView>()
+
 type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: () => string }; component: ComponentType<Record<string, unknown>> }
-const t = ((key: keyof typeof zh) => zh[key] ?? key) as never
+const t: T = key => zh[key] ?? key
 function fixture(listed: string[]) {
   const entries: Entry[] = []
   const dictionaries: Record<string, unknown> = {}
-  const ctx = {
-    slots: { inject: (_name: string, register: () => void) => register(), register: (options: Entry['options'], component: Entry['component']) => { entries.push({ options, component }); return () => {} } },
-    locale: { register: (ns: string, value: unknown) => { dictionaries[ns] = value; return () => {} }, bind: () => t },
-    effect: (effect: () => unknown) => { effect() },
-    sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: Object.fromEntries(listed.map(id => [id, {}])) }) }, refresh: vi.fn(async () => {}) },
-    uiWorkspace: { openSession: vi.fn() },
-    // Omit config form service so Deployment renders read-only.
-    get: () => undefined,
-  }
-  apply(ctx as never)
+  const { sessions } = sessionCatalog(listed, vi.fn(async () => {}))
+  const ctx = Object.assign(new Context(), { sessions })
+  onTestFinished(() => ctx.fiber.dispose())
+  ctx.reflect.provide('slots', {
+    inject: (_name: string, register: () => void) => register(),
+    register: (options: Entry['options'], component: Entry['component']) => { entries.push({ options, component }); return () => {} },
+  })
+  ctx.reflect.provide('locale', {
+    register: (ns: string, value: unknown) => { dictionaries[ns] = value; return () => { delete dictionaries[ns] } },
+    bind: () => t,
+  })
+  ctx.reflect.provide('uiWorkspace', { openSession: vi.fn<typeof ctx.uiWorkspace.openSession>() })
+  // Omitting configForms exercises read-only deployment settings.
+  apply(ctx)
   const entry = (name: string) => entries.find(item => item.options.name === name)!
   return { ctx, entries, dictionaries, main: entry('main'), nav: entry('sidebar.panellist') }
 }
@@ -50,14 +65,16 @@ const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
 }))
 afterEach(() => { vi.unstubAllGlobals() })
 
-it('registers a localized main panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
-  const { entries, dictionaries, main, nav } = fixture([])
+it('registers the three panel slots and releases its locale when the client plugin unloads', async () => {
+  const { ctx, entries, dictionaries, main, nav } = fixture([])
   expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config'])
   expect(entries[2]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
   expect(nav.options.label?.()).toBe('Superagent')
+  await ctx.fiber.dispose()
+  expect(Object.keys(dictionaries)).toEqual([])
 })
 
 it('opens a listed Session through the workspace from the main panel', async () => {

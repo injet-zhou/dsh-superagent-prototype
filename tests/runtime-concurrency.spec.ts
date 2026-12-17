@@ -1,4 +1,6 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
@@ -8,6 +10,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 import { CHAT, MEMBER, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { eventsFor } from './fixtures/session.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -18,14 +21,15 @@ const linkLookedUp = (messageId: string) =>
 /** Hold the first resolution of a Session until `gate` resolves; `held()` says whether it began. */
 function holdSession(sessionId: string, gate: Promise<void>) {
   let held = false
-  h.controller.resolveAgent.mockImplementation(async (id: string) => { if (id === sessionId && !held) { held = true; await gate } return h.resolveDefault(id) })
+  const resolve = h.controller.resolveAgent.getMockImplementation()!
+  h.controller.resolveAgent.mockImplementation(async id => { if (id === sessionId && !held) { held = true; await gate } return resolve(id) })
   return () => held
 }
 /** The turn of a Session's agent ends, and DSH says so. */
 const idle = (sessionId: string) => {
   const agent = h.agents.get(sessionId)!
   agent.status = 'idle'
-  h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  eventsFor(h.ctx, agent.id).emit('agent/status', { status: 'idle' })
 }
 
 it('evaluates a message that arrives on a thread while an earlier candidate\'s card waits for its link, in the thread\'s next Eval', async () => {
@@ -180,9 +184,10 @@ it('records on the ticket that its worker Session could not be created again', a
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   h.agents.get(one.sessionId)!.status = 'idle'
   h.agents.delete(one.sessionId)
-  h.controller.resolveAgent.mockImplementation(async (id: string) => {
+  const resolve = h.controller.resolveAgent.getMockImplementation()!
+  h.controller.resolveAgent.mockImplementation(async id => {
     if (id === one.sessionId) throw new Error('The Session store is offline')
-    return h.resolveDefault(id)
+    return resolve(id)
   })
   h.runtime.receive(feishu('2', '一的补充', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' })); await h.runtime.idle()
   expect(h.runtime.store.tickets.get(one.ticket.id)).toMatchObject({ delivery: { error: expect.stringContaining('The Session store is offline') } })
@@ -191,7 +196,7 @@ it('records on the ticket that its worker Session could not be created again', a
 it('lets a worker go on after a passing provider failure, three times, before its ticket fails', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-  const fail = (error: unknown) => { h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: 1, step: 1, error } as never) }
+  const fail = (error: unknown) => { eventsFor(h.ctx, one.sessionId).emit('agent/error', { turn: 1, step: 1, error }) }
   const busy = Object.assign(new Error('Service Unavailable'), { status: 503 })
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
@@ -215,13 +220,13 @@ describe('a worker that goes on after a passing failure', () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const agent = h.agents.get(one.sessionId)!
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-    const fail = () => { h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: busy() } as never) }
+    const fail = () => { eventsFor(h.ctx, agent.id).emit('agent/error', { turn: 1, step: 1, error: busy() }) }
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try { fail(); fail(); fail(); await vi.advanceTimersByTimeAsync(60_000) } finally { vi.useRealTimers() }
     expect(told(one.sessionId)).toHaveLength(3)
     // Once the resumed turn ends normally, a later passing failure starts a new retry count rather than counting as the fourth in a row.
     agent.status = 'idle'
-    h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+    eventsFor(h.ctx, agent.id).emit('agent/status', { status: 'idle' })
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
     fail()
     await h.runtime.idle()
@@ -234,7 +239,7 @@ describe('a worker that goes on after a passing failure', () => {
     await h.runtime.settings.pause(true, 'panel')
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
-      h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: busy() } as never)
+      eventsFor(h.ctx, agent.id).emit('agent/error', { turn: 1, step: 1, error: busy() })
       await vi.advanceTimersByTimeAsync(20_000)
       expect(told(one.sessionId)).toEqual([])
       await h.runtime.settings.pause(false, 'panel')
@@ -246,7 +251,7 @@ describe('a worker that goes on after a passing failure', () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
-      h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: 1, step: 1, error: busy() } as never)
+      eventsFor(h.ctx, one.sessionId).emit('agent/error', { turn: 1, step: 1, error: busy() })
       await h.runtime.stop()
       // Its timer is cleared with the Executor, so nothing reads the closed database.
       await vi.advanceTimersByTimeAsync(60_000)
@@ -257,8 +262,8 @@ describe('a worker that goes on after a passing failure', () => {
 describe('a worker whose work runs in the background', () => {
   /** The worker's last words, as its Session holds them. */
   const said = (sessionId: string, text: string) => {
-    (h.agents.get(sessionId) as unknown as { session: { snapshotEvents: () => unknown[] } }).session.snapshotEvents =
-      () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }]
+    const message = createAssistantMessage({ content: [{ type: 'text', text }], source: { provider: 'host', model: 'default' } })
+    h.ctx.agents.get(SessionId(sessionId))!.session.append('assistant/message', { turn: 1, step: 1, stream: [], message }, { surfaceOp: 'append' })
   }
   const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60_000)
   it('stays busy while its shell job runs, holding its slot, and reports waiting once the job ended and its turn ends', async () => {
@@ -273,7 +278,7 @@ describe('a worker whose work runs in the background', () => {
     const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
     expect(latestAssignment(h.runtime.store.tickets.get(two.ticket.id)!)).toMatchObject({ state: 'pending' })
     // The job ends, which wakes the worker with its result; its turn ends, and it reports waiting.
-    h.jobs.end(job)
+    await h.jobs.end(job)
     expect(h.agents.get(one.sessionId)!.status).toBe('running')
     idle(one.sessionId)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
@@ -294,12 +299,13 @@ describe('a worker whose work runs in the background', () => {
     const agent = h.agents.get(one.sessionId)!
     const job = h.jobs.run(one.sessionId), child = h.subagents.spawn(one.sessionId)
     h.runtime.engine.stopTicket(one.ticket.id)
-    await vi.waitFor(() => expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String)))
-    await vi.waitFor(() => expect(h.subagents.service.drainChildren).toHaveBeenCalledWith(agent, [child]))
+    await vi.waitFor(() => expect(h.jobs.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String)))
+    await vi.waitFor(() => expect(h.subagents.service.waitForTreeWork).toHaveBeenCalledWith(agent))
+    expect(h.subagents.live(child)).toBe(false)
     // The kill's end released the stop's own wait, which is how DSH tells the worker's job tools it was collected; the
     // released subagent's end, which DSH delivers before the release returns, is dropped with the turn it woke.
     expect(h.jobs.released).toBe(1)
-    await vi.waitFor(() => expect(agent.cancel.mock.invocationCallOrder.at(-1)).toBeGreaterThan(h.subagents.service.drainChildren.mock.invocationCallOrder[0]!))
+    await vi.waitFor(() => expect(agent.cancel.mock.invocationCallOrder.at(-1)).toBeGreaterThan(h.subagents.service.waitForTreeWork.mock.invocationCallOrder[0]!))
     expect(agent.cancel).toHaveBeenLastCalledWith({ kind: 'user' }, { keepInbox: false })
     // Its Session still admits subagents, as when the ticket resumes.
     expect(() => h.subagents.spawn(one.sessionId)).not.toThrow()
@@ -334,10 +340,10 @@ describe('a worker whose work runs in the background', () => {
     // The subagent stops, and the turn its end woke is cancelled; the job's end is collected.
     await vi.waitFor(() => expect(h.subagents.live(child)).toBe(false))
     await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('idle'))
-    expect(h.jobs.service.wait).toHaveBeenCalledWith(job, expect.any(Number), one.sessionId, expect.anything())
+    expect(h.jobs.wait).toHaveBeenCalledWith(job, expect.any(Number), one.sessionId, expect.anything())
     expect(h.runtime.executor.activeCount()).toBe(0)
-    expect(h.jobs.service.kill).not.toHaveBeenCalled()
-    h.jobs.end(job)
+    expect(h.jobs.kill).not.toHaveBeenCalled()
+    await h.jobs.end(job)
     expect(h.agents.get(one.sessionId)!.status).toBe('idle')
     expect(h.jobs.released).toBe(1)
     // The worker reads of the end at its next turn.
@@ -367,15 +373,16 @@ describe('a worker whose work runs in the background', () => {
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Which color?' }); await h.runtime.idle()
     // A person answers in the worker's Session, which the ticket does not record; the turn starts a subagent and a job.
     await new Promise(resolve => setTimeout(resolve, 5))
-    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'typed', role: 'user', content: [], source: { kind: 'user' } }, turn: 2 } as never)
+    const message = createUserMessage({ content: [{ type: 'text', text: 'Blue' }], source: { kind: 'user' } })
+    eventsFor(h.ctx, agent.id).emit('agent/inbox/claimed', { message, turn: 2 })
     const child = h.subagents.spawn(one.sessionId), job = h.jobs.run(one.sessionId)
     idle(one.sessionId); await h.runtime.idle()
     await new Promise(resolve => setTimeout(resolve, 10))
     // They keep the worker busy, as any turn's background work does.
     expect(h.subagents.live(child)).toBe(true)
-    expect(h.jobs.service.wait).not.toHaveBeenCalled()
+    expect(h.jobs.wait).not.toHaveBeenCalled()
     expect(h.runtime.executor.activeCount()).toBe(1)
-    h.subagents.settle(child); h.jobs.end(job)
+    h.subagents.settle(child); await h.jobs.end(job)
     expect(agent.status).toBe('running')
   })
   it('leaves the jobs a worker left to a person out of a later turn\'s background work, and does not kill them at the limit', async () => {
@@ -385,13 +392,13 @@ describe('a worker whose work runs in the background', () => {
     const server = h.jobs.run(one.sessionId, 'pnpm preview')
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Preview up' }); await h.runtime.idle()
     idle(one.sessionId); await h.runtime.idle()
-    await vi.waitFor(() => expect(h.jobs.service.wait).toHaveBeenCalledWith(server, expect.any(Number), one.sessionId, expect.anything()))
+    await vi.waitFor(() => expect(h.jobs.wait).toHaveBeenCalledWith(server, expect.any(Number), one.sessionId, expect.anything()))
     await new Promise(resolve => setTimeout(resolve, 5))
     h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.'); await h.runtime.idle()
     await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('running'))
     idle(one.sessionId)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
-    expect(h.jobs.service.kill).not.toHaveBeenCalled()
+    expect(h.jobs.kill).not.toHaveBeenCalled()
     expect(h.runtime.executor.activeCount()).toBe(0)
   })
   it('records each end of a worker\'s turn on its Assignment, also after its ready report', async () => {
@@ -427,7 +434,7 @@ describe('a worker whose work runs in the background', () => {
     idle(one.sessionId); await h.runtime.idle()
     h.runtime.engine.threadClosed({ source: 'github', id: '7' }, 'merged', new Date().toISOString())
     expect(ticket().ended).toBeUndefined()
-    expect(h.jobs.service.kill).not.toHaveBeenCalled()
+    expect(h.jobs.kill).not.toHaveBeenCalled()
   })
   it('keeps a worker busy with what it started after a message reached its ready ticket', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -444,9 +451,9 @@ describe('a worker whose work runs in the background', () => {
     const job = h.jobs.run(one.sessionId)
     idle(one.sessionId); await h.runtime.idle()
     await new Promise(resolve => setTimeout(resolve, 10))
-    expect(h.jobs.service.kill).not.toHaveBeenCalled()
+    expect(h.jobs.kill).not.toHaveBeenCalled()
     expect(h.runtime.executor.activeCount()).toBe(1)
-    h.jobs.end(job); idle(one.sessionId)
+    await h.jobs.end(job); idle(one.sessionId)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
   })
   it('gives each idle of a worker its own 30 minutes, not counting the turns that ends of its background work wake it for', async () => {
@@ -459,17 +466,17 @@ describe('a worker whose work runs in the background', () => {
       idle(one.sessionId)
       await minutes(20)
       // The job ends and wakes the worker, which starts another and ends its turn 5 minutes later.
-      h.jobs.end(first)
+      await h.jobs.end(first)
       second = h.jobs.run(one.sessionId)
       await minutes(5)
       idle(one.sessionId)
       // 35 minutes after the first idle, 10 after the second.
       await minutes(10)
-      expect(h.jobs.service.kill).not.toHaveBeenCalled()
+      expect(h.jobs.kill).not.toHaveBeenCalled()
       expect(latestAssignment(ticket())?.report).toBeUndefined()
       await minutes(20)
     } finally { vi.useRealTimers() }
-    await vi.waitFor(() => expect(h.jobs.service.kill).toHaveBeenCalledWith(second, one.sessionId, expect.any(String)))
+    await vi.waitFor(() => expect(h.jobs.kill).toHaveBeenCalledWith(second, one.sessionId, expect.any(String)))
     expect(latestAssignment(ticket())?.report?.state).toBe('waiting')
   })
   it('kills the jobs that run 30 minutes after the turn ended, leaving its subagents, and reports waiting after the worker\'s words', async () => {
@@ -486,7 +493,7 @@ describe('a worker whose work runs in the background', () => {
     } finally { vi.useRealTimers() }
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report).toMatchObject({ state: 'waiting', summary: 'The tests run in the background.\n\n'
       + `Background jobs ran 30 minutes after the worker's turn ended and were killed: ${job} (pnpm test).` }))
-    expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
+    expect(h.jobs.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
     // The kill was collected, so the worker reads of it at its next turn.
     expect(h.agents.get(one.sessionId)!.inject).toHaveBeenCalledWith(expect.objectContaining({ content: [expect.objectContaining({
       text: `Your background jobs ran 30 minutes after your turn ended and were killed: ${job} (pnpm test).` })] }))
@@ -509,14 +516,14 @@ describe('a worker whose work runs in the background', () => {
     h.subagents.spawn(one.sessionId)
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'PR ready' }); await h.runtime.idle()
     // A person's message is on its way into the worker's Session, held there, as the worker hands off; the release is slow.
-    const session = deferred(), drain = deferred(), release = h.subagents.service.drainChildren.getMockImplementation()!
-    h.subagents.service.drainChildren.mockImplementationOnce(async (parent, ids) => { await drain.promise; await release(parent, ids) })
+    const session = deferred(), drain = deferred(), release = h.subagents.service.waitForTreeWork.getMockImplementation()!
+    h.subagents.service.waitForTreeWork.mockImplementationOnce(async parent => { await drain.promise; return release(parent) })
     await new Promise(resolve => setTimeout(resolve, 5))
     const held = holdSession(one.sessionId, session.promise)
     h.runtime.receive(feishu('2', '按钮再大一点', { mentions: [], root_id: 'om_1' }))
     await vi.waitFor(() => expect(held()).toBe(true))
     idle(one.sessionId)
-    await vi.waitFor(() => expect(h.subagents.service.drainChildren).toHaveBeenCalled())
+    await vi.waitFor(() => expect(h.subagents.service.waitForTreeWork).toHaveBeenCalled())
     session.resolve()
     await new Promise(resolve => setTimeout(resolve, 20))
     drain.resolve()
@@ -533,9 +540,10 @@ describe('a worker whose work runs in the background', () => {
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
     // A subagent still runs, whose release is slow; one Input waits in the Session's inbox, another in the ticket.
     h.subagents.spawn(one.sessionId)
-    const gate = deferred(), drain = h.subagents.service.drainChildren.getMockImplementation()!
-    h.subagents.service.drainChildren.mockImplementationOnce(async (parent, ids) => { await gate.promise; await drain(parent, ids) })
-    agent.inbox.nextStep.push({ id: 'taken-later', role: 'user', content: [{ type: 'text', text: 'Handed over' }], source: { kind: 'user' } } as never)
+    const gate = deferred(), drain = h.subagents.service.waitForTreeWork.getMockImplementation()!
+    h.subagents.service.waitForTreeWork.mockImplementationOnce(async parent => { await gate.promise; return drain(parent) })
+    const parked = createUserMessage({ content: [{ type: 'text', text: 'Handed over' }], source: { kind: 'user' } })
+    agent.inbox.nextStep.push(parked)
     const stored = ticket()
     stored.inputs.push({ id: 'input-late', kind: 'text', text: 'One more thing', at: new Date().toISOString() })
     stored.undelivered.push('input-late')
@@ -550,7 +558,7 @@ describe('a worker whose work runs in the background', () => {
     gate.resolve()
     await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(late))
     expect(agent.cancel).not.toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
-    expect(agent.inbox.nextStep.map(message => message.id)).toContain('taken-later')
+    expect(agent.inbox.nextStep.map(message => message.id)).toContain(parked.id)
     // The turn the subagent's end woke and the release cancelled reports nothing.
     await h.runtime.idle()
     expect(reports()).toBe(reported)
@@ -561,20 +569,34 @@ describe('a worker whose work runs in the background', () => {
     const server = h.jobs.run(one.sessionId, 'pnpm dev')
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Which size?' }); await h.runtime.idle()
     idle(one.sessionId)
-    await vi.waitFor(() => expect(h.jobs.service.wait).toHaveBeenCalledWith(server, expect.any(Number), one.sessionId, expect.anything()))
+    await vi.waitFor(() => expect(h.jobs.wait).toHaveBeenCalledWith(server, expect.any(Number), one.sessionId, expect.anything()))
     // The server ends while the host stops, after it cancelled the workers.
     const cancel = agent.cancel.getMockImplementation()!
-    agent.cancel.mockImplementationOnce((...args: unknown[]) => { h.jobs.end(server); return cancel(...args as [unknown, { keepInbox?: boolean }]) })
+    agent.cancel.mockImplementationOnce((...args: unknown[]) => { void h.jobs.end(server); return cancel(...args as [unknown, { keepInbox?: boolean }]) })
     const woken = agent.followup.mock.calls.length
     await h.stop()
     expect(agent.followup.mock.calls.length).toBe(woken)
     expect(agent.status).toBe('idle')
   })
+  it('collects router and worker settlements from the start of shutdown without losing parked input', async () => {
+    const { sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const ids = [h.runtime.masterId, sessionId]
+    const jobs = ids.map(id => h.jobs.run(id))
+    const parked = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'later' }] })
+    h.agents.get(sessionId)!.inject(parked)
+    const wakes: string[] = []
+    h.ctx.on('agent/status', ({ agent, status }) => { if (status === 'running') wakes.push(agent.id) })
+    const closing = h.runtime.stop()
+    await Promise.all([closing, ...jobs.map(id => h.jobs.end(id))])
+    expect(h.jobs.released).toBe(2)
+    expect(wakes).toEqual([])
+    expect(h.agents.get(sessionId)!.inbox.nextStep).toContain(parked)
+  })
   it('stops every worker\'s jobs and subagents when dsh-superagent stops, before it releases their tool limits', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const job = h.jobs.run(one.sessionId), child = h.subagents.spawn(one.sessionId)
     await h.stop()
-    expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
+    expect(h.jobs.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
     expect(h.subagents.live(child)).toBe(false)
   })
   it('cancels no worker for a subagent that ended before, and cancels the turn a release woke also when the release fails', async () => {
@@ -589,17 +611,17 @@ describe('a worker whose work runs in the background', () => {
     const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
     const other = h.agents.get(two.sessionId)!
     const child = h.subagents.spawn(two.sessionId)
-    h.subagents.service.drainChildren.mockImplementationOnce(async () => { h.subagents.settle(child); throw new Error('ACTIVATION_TEARDOWN_FAILED') })
+    h.subagents.service.waitForTreeWork.mockImplementationOnce(async () => { h.subagents.settle(child); throw new Error('ACTIVATION_TEARDOWN_FAILED') })
     h.runtime.engine.stopTicket(two.ticket.id)
-    await vi.waitFor(() => expect(h.subagents.service.drainChildren).toHaveBeenCalled())
-    await vi.waitFor(() => expect(other.cancel.mock.invocationCallOrder.at(-1)).toBeGreaterThan(h.subagents.service.drainChildren.mock.invocationCallOrder.at(-1)!))
+    await vi.waitFor(() => expect(h.subagents.service.waitForTreeWork).toHaveBeenCalled())
+    await vi.waitFor(() => expect(other.cancel.mock.invocationCallOrder.at(-1)).toBeGreaterThan(h.subagents.service.waitForTreeWork.mock.invocationCallOrder.at(-1)!))
   })
   it('stops the jobs and the turn of a worker a restart in this process left running, before its Assignment starts again', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const job = h.jobs.run(one.sessionId)
     h.runtime.executor.resume()
     expect(h.agents.get(one.sessionId)!.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
-    await vi.waitFor(() => expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String)))
+    await vi.waitFor(() => expect(h.jobs.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String)))
     expect(h.runtime.store.tickets.get(one.ticket.id)!.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
   })
   it('stops a ticket whose worker Session was never created without a health error, and goes on past a failing kill', async () => {
@@ -609,8 +631,8 @@ describe('a worker whose work runs in the background', () => {
     const queued = await h.acceptedTicket(feishu('5', '@bot 修二'))
     expect(h.agents.has(queued.sessionId)).toBe(false)
     // DSH cannot list the children of a Session that does not exist.
-    const list = h.subagents.service.listChildren.getMockImplementation()!
-    h.subagents.service.listChildren.mockImplementation(async (id: string) => {
+    const list = h.subagents.service.listDescendants.getMockImplementation()!
+    h.subagents.service.listDescendants.mockImplementation(async (id: string) => {
       if (id === queued.sessionId) throw new Error('SESSION_QUERY_SESSION_NOT_FOUND')
       return list(id)
     })
@@ -621,10 +643,10 @@ describe('a worker whose work runs in the background', () => {
     const one = h.runtime.store.tickets.list().find(ticket => ticket.id !== queued.ticket.id)!
     const sessionId = `worker-${one.id}`
     const [first, second] = [h.jobs.run(sessionId), h.jobs.run(sessionId)]
-    h.jobs.service.kill.mockImplementationOnce(() => { throw new Error('No such process') })
+    h.jobs.kill.mockImplementationOnce(() => { throw new Error('No such process') })
     h.runtime.engine.stopTicket(one.id)
-    await vi.waitFor(() => expect(h.jobs.service.kill).toHaveBeenCalledWith(second, sessionId, expect.any(String)))
-    expect(h.jobs.service.kill).toHaveBeenCalledWith(first, sessionId, expect.any(String))
+    await vi.waitFor(() => expect(h.jobs.kill).toHaveBeenCalledWith(second, sessionId, expect.any(String)))
+    expect(h.jobs.kill).toHaveBeenCalledWith(first, sessionId, expect.any(String))
   })
 })
 describe('what a worker read', () => {
@@ -699,7 +721,8 @@ describe('what a worker read', () => {
     // persists for the launch that loads it.
     const agent = h.agents.get(one.sessionId)!
     h.agents.delete(one.sessionId); agent.status = 'idle'
-    h.controller.resolveAgent.mockImplementation(async (id: string) => { if (id === one.sessionId) h.agents.set(id, agent); return h.resolveDefault(id) })
+    const resolve = h.controller.resolveAgent.getMockImplementation()!
+    h.controller.resolveAgent.mockImplementation(async id => { if (id === one.sessionId) h.agents.set(id, agent); return resolve(id) })
     const waiting: string[][] = [], launch = agent.followup.getMockImplementation()!
     agent.followup.mockImplementation(message => { waiting.push([...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(item => item.id)); launch(message) })
     h.runtime.executor.resume()
@@ -766,9 +789,9 @@ it('reports nothing for a worker whose turn ends while it waits out the backoff 
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   const agent = h.agents.get(one.sessionId)!
   const relayed = h.relays(h.runtime.masterId).length
-  h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: Object.assign(new Error('Service Unavailable'), { status: 503 }) } as never)
+  eventsFor(h.ctx, agent.id).emit('agent/error', { turn: 1, step: 1, error: Object.assign(new Error('Service Unavailable'), { status: 503 }) })
   agent.status = 'idle'
-  h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  eventsFor(h.ctx, agent.id).emit('agent/status', { status: 'idle' })
   await h.runtime.idle()
   await new Promise(resolve => setTimeout(resolve, 20))
   expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toBeUndefined()
@@ -780,7 +803,7 @@ it('wakes an idle worker for a status request in the slot kept for a person, whi
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   // Its worker ended its turn without a report, so it waits.
   h.agents.get(one.sessionId)!.status = 'idle'
-  h.ctx.emit('agent/status', { agent: h.agents.get(one.sessionId), status: 'idle' } as never)
+  eventsFor(h.ctx, one.sessionId).emit('agent/status', { status: 'idle' })
   await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe('waiting'))
   const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
   expect(h.agents.get(two.sessionId)!.status).toBe('running')
@@ -806,7 +829,7 @@ it('reports a worker waiting when its turn ends after a person answered its bloc
   const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
   expect(waitsForPerson(ticket())).toBe(false)
   h.agents.get(one.sessionId)!.status = 'idle'
-  h.ctx.emit('agent/status', { agent: h.agents.get(one.sessionId), status: 'idle' } as never)
+  eventsFor(h.ctx, one.sessionId).emit('agent/status', { status: 'idle' })
   await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
 })
 
@@ -841,7 +864,7 @@ it('resumes an ended ticket a person wrote to during a pause once it lifts, unde
 
 it('ends a worker\'s turn only when the stop that ended its Assignment commits', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
-  const worker = h.agents.get(one.sessionId)! as unknown as { cancel: ReturnType<typeof vi.fn> }
+  const worker = h.agents.get(one.sessionId)!
   expect(() => h.runtime.store.atomic(() => { h.runtime.engine.stopTicket(one.ticket.id); throw new Error('rolled back') })).toThrow('rolled back')
   expect(worker.cancel).not.toHaveBeenCalled()
   expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeUndefined()

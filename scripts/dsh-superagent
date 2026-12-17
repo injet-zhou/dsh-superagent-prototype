@@ -2,13 +2,15 @@
 """Manage a local dsh-superagent service (one DSH profile, default `superagent`) without affecting other tmux sessions.
 
 `status`, `start`, `restart`, and `update` exit 0 while the service runs normally; 1 when it is stopped, duplicated, unreachable, or
-reporting a runtime error, which `restart` may fix; 2 when it runs while a component such as a Source reports an error;
+reporting a runtime error, which `restart` may fix; 2 on a health authentication or component error;
 and 3 when it runs and waits for setup. A restart fixes neither 2 nor 3: they need a person.
 """
 
 import argparse
-from contextlib import redirect_stdout
+import base64
+from contextlib import closing, redirect_stdout
 import fcntl
+import http.client
 import json
 import os
 from pathlib import Path
@@ -19,9 +21,7 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS = ROOT / '.artifacts'
@@ -81,13 +81,69 @@ def processes(profile):
     return found + [pid] if pid not in found and running(pid, profile) else found
 
 
-def state(url):
+class HealthAuthenticationError(RuntimeError):
+    def __init__(self):
+        super().__init__('DSH health check authentication failed. Check the running profile and its launch URL.')
+
+
+def read_state(url, entry):
+    """Use only the running local origin for DSH credentials. No proxy, redirects, cookie files or browser login."""
+    target = urllib.parse.urlsplit(url)
+    if target.scheme not in ('http', 'https') or not target.hostname or target.username is not None:
+        return None
+    transport = http.client.HTTPSConnection if target.scheme == 'https' else http.client.HTTPConnection
+
+    def connect():
+        return transport(target.hostname, target.port, timeout=2)
+
+    path = target.path.rstrip('/') + '/orchestrator/api/state'
+    headers = {'x-orchestrator-request': '1'}
+    with closing(connect()) as api:
+        api.request('GET', path, headers=headers)
+        with api.getresponse() as response:
+            if response.status == 200:
+                return json.load(response)
+            if response.status == 403:
+                raise HealthAuthenticationError()
+            if response.status != 401:
+                return None
+            response.read()
+
+        launch = urllib.parse.urlsplit(entry)
+        tokens = urllib.parse.parse_qs(launch.query).get('token', [])
+        if (target.hostname not in ('127.0.0.1', 'localhost') or target.scheme != launch.scheme
+                or target.netloc != launch.netloc or target.path.rstrip('/') or launch.path.rstrip('/') or len(tokens) != 1):
+            raise HealthAuthenticationError()
+
+        query = urllib.parse.urlencode({'token': tokens[0], 'interactions': 'none'})
+        api.request('GET', '/connect?' + query)
+        with api.getresponse() as response:
+            cookie = response.getheader('Set-Cookie', '').split(';', 1)[0]
+            if response.status != 302 or response.getheader('Location') != './api/remote.mux' or not cookie:
+                raise HealthAuthenticationError()
+            response.read()
+
+        # rc.3 binds the operator to this socket. No RPC frames are needed. Closing it revokes the API cookie.
+        with closing(connect()) as lease:
+            key = base64.b64encode(os.urandom(16)).decode('ascii')
+            lease.request('GET', '/api/remote.mux', headers={'Cookie': cookie, 'Connection': 'Upgrade',
+                          'Upgrade': 'websocket', 'Sec-WebSocket-Key': key, 'Sec-WebSocket-Version': '13'})
+            with lease.getresponse() as upgraded:
+                if upgraded.status != 101:
+                    raise HealthAuthenticationError()
+                api.request('GET', path, headers={**headers, 'Cookie': cookie})
+                with api.getresponse() as response:
+                    if response.status in (401, 403):
+                        raise HealthAuthenticationError()
+                    return json.load(response) if response.status == 200 else None
+
+
+def state(args, entry):
     """Fetch health and setup status from the management API, or return None if unreachable."""
-    request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/state',
-                                     headers={'x-orchestrator-request': '1'})
     try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            value = json.load(response)
+        value = read_state(args.url or entry, entry)
+        if value is None:
+            return None
         # Keys omitted by another version read as empty so the service is not mistaken for unreachable.
         health, setup = value.get('health') or {}, value.get('setup') or {}
         entries = {name: entry if isinstance(entry, dict) else {} for name, entry in health.items()}
@@ -95,7 +151,7 @@ def state(url):
                 'errors': {name: str(entry.get('detail', '')) for name, entry in entries.items() if entry.get('state') == 'error'},
                 'setup': setup.get('problem'), 'feishu': setup.get('feishuProblem'), 'discord': setup.get('discordProblem'),
                 'wecom': setup.get('wecomProblem')}
-    except (OSError, ValueError, AttributeError):
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
         return None
 
 
@@ -149,10 +205,10 @@ def browser_url(args, pids):
     return args.url or 'http://127.0.0.1:3082'
 
 
-def health_url(args, pids):
-    """Follow the running instance's address unless the operator supplied a health-check URL."""
-    parsed = urllib.parse.urlsplit(args.url or browser_url(args, pids))
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', '')).rstrip('/')
+def public_url(url):
+    """Only the explicit url command may print a login link."""
+    parsed = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc.rsplit('@', 1)[-1], parsed.path, '', '')).rstrip('/')
 
 
 def url(args):
@@ -165,14 +221,22 @@ def url(args):
 
 def status(args):
     pids = processes(args.profile)
-    check_url = health_url(args, pids)
-    current = state(check_url) if pids else None
-    print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': browser_url(args, pids), 'health_url': check_url,
+    entry = browser_url(args, pids)
+    try:
+        current = state(args, entry) if pids else None
+    except HealthAuthenticationError as error:
+        return report(args, pids, entry, None, error)
+    return report(args, pids, entry, current)
+
+
+def report(args, pids, entry, current, auth_error=None):
+    errors = {'authentication': str(auth_error)} if auth_error else current and current['errors']
+    print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': public_url(entry), 'health_url': public_url(args.url or entry),
                       'manually_stopped': stopped(args.profile), 'health': current and current['health'],
-                      'errors': current and current['errors'], 'setup': current and current['setup'],
+                      'errors': errors, 'setup': current and current['setup'],
                       'feishu': current and current['feishu'], 'discord': current and current['discord'],
                       'wecom': current and current['wecom']}, ensure_ascii=False, indent=2))
-    return outcome(pids, current)
+    return PART_ERROR if auth_error else outcome(pids, current)
 
 
 def check(args):
@@ -180,7 +244,7 @@ def check(args):
     if stopped(args.profile):
         return 0
     pids = processes(args.profile)
-    current = state(health_url(args, pids)) if pids else None
+    current = state(args, browser_url(args, pids)) if pids else None
     code = outcome(pids, current)
     if code == 1:
         if not shutil.which('dsh') or not shutil.which('tmux'):
@@ -235,7 +299,7 @@ def start(args):
             raise RuntimeError('Both dsh and tmux must be on PATH.')
         exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session],
                                 capture_output=True).returncode == 0
-        if state(health_url(args, pids)) is not None:
+        if state(args, browser_url(args, pids)) is not None:
             raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
         stamp = time.strftime('%Y%m%d-%H%M%S')
         log = ARTIFACTS / f'dsh-superagent-{args.profile}-{stamp}-{os.getpid()}.log'
@@ -259,9 +323,10 @@ def start(args):
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         pids = processes(args.profile)
-        current = state(health_url(args, pids))
+        entry = browser_url(args, pids)
+        current = state(args, entry)
         if pids and runtime_up(current):
-            code = status(args)
+            code = report(args, pids, entry, current)
             if current['setup']:
                 print('dsh-superagent is waiting for setup: ' + str(current['setup'].get('detail', '')))
             if current['feishu']:
@@ -275,7 +340,7 @@ def start(args):
                 print('Fix it on the WeCom card of the Source settings, then recheck setup.')
             for name, detail in part_errors(current).items():
                 print(f'{name} reports an error, which a restart does not fix: {detail}')
-            print('URL: ' + browser_url(args, processes(args.profile)))
+            print('URL: ' + public_url(entry))
             return code
         time.sleep(1)
     status(args)
@@ -317,7 +382,7 @@ def main():
     parser.add_argument('--profile', default=os.environ.get('DSH_SUPERAGENT_PROFILE') or 'superagent',
                         help='DSH profile that loads dsh-superagent; its tmux session is dsh-<profile>.')
     parser.add_argument('--url', default=os.environ.get('DSH_SUPERAGENT_URL') or None,
-                        help='Health-check URL; defaults to the running instance URL, then http://127.0.0.1:3082.')
+                        help='Health-check URL. Only the running instance’s local origin receives login credentials.')
     parser.add_argument('--timeout', type=float, default=60, help='Startup timeout in seconds.')
     parser.add_argument('--stop-timeout', type=float, default=300,
                         help='Graceful shutdown timeout in seconds; running Executor Sessions finish their step first.')
@@ -356,6 +421,9 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except HealthAuthenticationError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(PART_ERROR)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

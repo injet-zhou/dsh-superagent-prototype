@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Store } from '../../src/app/store.ts'
 import { HealthBoard } from '../../src/infra/health.ts'
@@ -21,7 +21,7 @@ import { resolveEvidence } from '../../src/app/memory/evidence.ts'
 import { sessionHistory } from '../../src/app/session-history.ts'
 
 export const name = 'dsh-superagent-memory-smoke'
-export const inject = ['llm', 'agents', 'credentials', 'sessions', 'sessionController', 'sessionPersistence', 'tools', 'permissionPresets']
+export const inject = ['llm', 'agents', 'sessionData', 'sessions', 'sessionController', 'sessionPersistence', 'sessionQuery', 'tools', 'permissionPresets']
 export async function apply(ctx) {
   const provider = process.env.DSH_MEMORY_SMOKE_PROVIDER, model = process.env.DSH_MEMORY_SMOKE_MODEL
   if (!provider || !model) throw new Error('Set DSH_MEMORY_SMOKE_PROVIDER and DSH_MEMORY_SMOKE_MODEL in an isolated profile')
@@ -62,7 +62,7 @@ export async function apply(ctx) {
   const host = { store, memory, effects, context: ctx, lifetime: lifetime.signal, analyzer: { propose: async (input, signal) => { if (input.mode === 'consolidate') report.stages.evidence = { events: input.events.length, checks: input.sourceChecks, relatedNotes: input.relatedNotes?.length ?? 0 }; const result = await adapter.propose(input, signal); await writeFile(join(directory, input.mode + '-proposals.json'), JSON.stringify(result, null, 2), { mode: 0o600 }); return result } }, paused: () => false }
   const capture = new MemoryCapture(host), dreaming = new MemoryDreaming(host), projection = new MemoryProjection(memory, directory, lifetime.signal)
   const attestor = new MemoryAttestor(host)
-  let testAgent, releaseAttestation
+  let testAgent, releaseAttestation, data, detach
   const ticketId = `smoke-${fingerprint(directory).slice(0, 12)}`, sessionId = SessionId(`worker-${ticketId}`)
   try {
     // This deterministic Host assertion is actual test evidence, not a model's claim that a test passed.
@@ -73,12 +73,16 @@ export async function apply(ctx) {
       origin: { triggerId: 'smoke', triggerIds: ['smoke'] }, channels: [], inputs: [], undelivered: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), execution: { name: 'fixture', directory: join(directory, 'fixture'), assignment: 'assignmentA' } }
     store.tickets.save(ticket)
     // A real attached/persisted DSH Session holds synthetic source events. No Agent is created for capture or Dreaming.
-    const session = ctx.sessions.create(sessionId, { meta: { cwd: join(directory, 'fixture') } })
+    data = await ctx.sessionData.create(sessionId, { cwd: join(directory, 'fixture') })
+    const session = ctx.sessions.prepare(data, { mode: 'create' })
+    await data.flush()
+    detach = ctx.sessions.enter(session)
+    ctx.sessions.announce(session)
     session.append('turn/start', { turn: 1 })
     const source = session.append('user/message', { id: MessageId('fixture-observation'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text:
       'Repository fixture fact, independently checked repeatedly: config.json uses schemaVersion 2. Reuse this fact only for config.json. API_KEY=fixture-never-persist-this-secret' }] }, { surfaceOp: 'append' })
     const end = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    await ctx.sessionPersistence.flush()
+    assert.equal(await ctx.sessions.flush(session), true)
     const inspected = await sessionHistory(ctx, sessionId, lifetime.signal)
     assert.deepEqual(inspected.find(event => event.seq === source.seq), source)
     effects.start()
@@ -92,12 +96,20 @@ export async function apply(ctx) {
       assert.equal(report.calls.length, callsAfterCapture)
       report.stages.capture = { candidates: memory.publisher().list('candidate').length, checkpoint: cursor.seq, replayCalls: 0 }
     } else report.stages.capture = { ran: false, reason: 'host-only' }
-    session.append('user/message', { id: MessageId('fixture-summary'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Compacted fixture observation' }] },
-      { surfaceOp: { op: 'replace', startSeq: source.seq, endSeq: source.seq }, sourceEventSeqs: [source.seq] })
-    const snapshot = session.snapshotEvents(), restored = session.constructor.create(sessionId, snapshot, session.header)
-    assert.deepEqual(restored.snapshotEvents().find(event => event.seq === source.seq), source)
-    await ctx.sessionPersistence.flush()
-    assert.deepEqual((await sessionHistory(ctx, sessionId)).find(event => event.seq === source.seq), source)
+    {
+      // A live observation's data can advance after its cursor is fixed.
+      using cut = await ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'none' })
+      session.append('user/message', { id: MessageId('fixture-summary'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Compacted fixture observation' }] },
+        { surfaceOp: { op: 'replace', startSeq: source.seq, endSeq: source.seq }, sourceEventSeqs: [source.seq] })
+      assert.deepEqual(await cut.data.readEvents(undefined, SessionLogOffset(cut.cursor + 1)), inspected)
+      assert.equal((await cut.data.readEvents()).length, inspected.length + 1)
+    }
+    // Detach after flushing so the next query must reopen the cold persisted log.
+    assert.equal(await ctx.sessions.flush(session), true)
+    detach(); detach = undefined
+    await data.close(); data = undefined
+    assert.equal(ctx.sessions.get(sessionId), undefined)
+    assert.deepEqual((await sessionHistory(ctx, sessionId, lifetime.signal, join(directory, 'fixture'))).find(event => event.seq === source.seq), source)
     report.stages.retention = { compactedSourceRetained: true, restoredSeqRetained: true }
     const fact = { kind: 'fact', title: 'Fixture schemaVersion', body: 'config.json has schemaVersion 2.', scope: { paths: ['config.json'] } }
     const verified = memory.publisher().create(fact, [{ ticketId, sessionId, eventRef: `seq:${source.seq}:${fingerprint(source)}`, kind: 'test',
@@ -170,6 +182,7 @@ export async function apply(ctx) {
     report.errorLocation = error?.stack?.split('\n').find(line => line.includes('memory-smoke/index.mjs'))
   } finally {
     lifetime.abort(); releaseAttestation?.(); await attestor.idle(); await effects.drain(); await projection.idle()
+    detach?.(); await data?.close()
     report.health = memory.status(); store.close()
     await writeFile(join(directory, 'report.json'), JSON.stringify(report, null, 2), { mode: 0o600 })
     console.log(`Memory smoke report: ${join(directory, 'report.json')}; success=${report.success}`)

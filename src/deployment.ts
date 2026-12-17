@@ -17,7 +17,7 @@ const absolute = (description: string) => s.string().pattern(/^\//).description(
 const RepositoryConfig: s<{ id?: string; name?: string }, { id: string; name: string }> = s.object({
   id: s.string().pattern(/^[a-z][a-z0-9-]{0,47}$/).required(), name: s.string().default(''),
 })
-/** Plugin configuration of the dsh-superagent entry. DSH settings can write volatile fields; limits apply live, while repository changes restart the plugin. Changing `stateDir` remounts the plugin. */
+/** DSH applies limits and repository changes live. Changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
   repositories: s.array(RepositoryConfig).default([]).description('Additional local repositories. Each uses its own settings and state under stateDir/repositories/<id>.').volatile(),
@@ -37,8 +37,6 @@ export interface Machine {
   rootStateDir?: string
   /** Present only for additional repository runtimes; also namespaces newly generated Ticket IDs. */
   repositoryId?: string
-  /** Multi-repository deployments inject execution environments without changing process.env. */
-  scopedEnvironment?: boolean
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -122,7 +120,7 @@ export type Probe = (argv: string[]) => Promise<string>
 /** Run startup checks through DSH's worker subprocess service with worker shims removed from PATH so a `gh` wrapper script reaches the real binary. */
 export function workerProbe(subprocess: SubprocessRuntime, stateDir: string, cwd: string, signal: AbortSignal): Probe {
   const path = withoutDirectory(process.env.PATH ?? '', workerBin(stateDir))
-  return argv => runAsWorker(subprocess, ['env', `PATH=${path}`, ...argv], cwd, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+  return argv => runAsWorker(subprocess, argv, cwd, AbortSignal.any([signal, AbortSignal.timeout(60_000)]), { PATH: path })
 }
 
 const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+$/), id: z.number().int().positive() })

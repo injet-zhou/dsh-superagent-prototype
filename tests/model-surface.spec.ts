@@ -2,6 +2,10 @@
  * Model surface contract tests: verify registered tools, system prompts, skills, and session inputs for the
  * orchestrator and worker roles against tool schemas, environment variables, glossary rules (`docs/001`), and size budgets.
  */
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { agentSession, eventsFor, readHandle, sessionProjections } from './fixtures/session.ts'
+import { executeBody, toolScope } from './fixtures/tools.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -26,10 +30,6 @@ import { testMachine } from './fixtures/deployment.ts'
 
 type Role = 'orchestrator' | 'worker'
 interface Surface { where: string; owner: string; role: Role | 'both'; text: string }
-interface Tool {
-  name: string; description: string; parameters: unknown
-  execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown>
-}
 type Section = (context: { signal?: AbortSignal }) => string
 interface Skill { name: string; description: string; content: string }
 
@@ -96,20 +96,17 @@ async function start() {
     return { done: Promise.resolve({ exitCode: 0, signal: null }), collected }
   } }
   const agents = new Map<string, { status: string }>()
-  const tools = new Map<string, Map<string, Tool>>()
+  const tools = new Map<string, Map<string, ToolDefinition>>()
   const sections = new Map<string, Section>()
   const skills = new Map<string, Skill[]>()
   const inputs: { sessionId: string; text: string }[] = []
   const create = async ({ sessionId }: { sessionId: string }) => {
     if (agents.has(sessionId)) return
-    const agentCtx = new Context()
-    const own = new Map<string, Tool>(), registered: Skill[] = []
-    tools.set(sessionId, own); skills.set(sessionId, registered)
-    const register = (tool: Tool) => { own.set(tool.name, tool); return () => own.delete(tool.name) }
-    agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: () => () => {}, guard: () => () => {} })
-    agentCtx.reflect.provide('skills', { register: (skill: Skill) => { registered.push(skill); return () => {} } })
+    const agent = { id: sessionId }, registered: Skill[] = []
     const section = (spec: { text: Section }) => { sections.set(sessionId, spec.text); return () => {} }
-    agentCtx.reflect.provide('systemPrompt', { section })
+    const { ctx: agentCtx, own } = toolScope(agent, section)
+    tools.set(sessionId, own); skills.set(sessionId, registered)
+    agentCtx.reflect.provide('skills', { register: (skill: Skill) => { registered.push(skill); return () => {} } })
     const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
       // A pending message taken out, as DSH's inbox does by its id.
       remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
@@ -123,17 +120,16 @@ async function start() {
     const deliver = (queue: UserMessage[]) => (message: UserMessage) => {
       queue.push(message); record(message); agents.get(sessionId)!.status = 'running'
     }
-    const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} }
-    agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver(inbox.nextTurn), steer: deliver(inbox.nextStep),
-      inject: record, status: 'idle', cancel: () => {}, whenIdle: async () => {}, session } as never)
+    const { session, model } = await agentSession(sessionId)
+    agents.set(sessionId, Object.assign(agent, { ctx: agentCtx, inbox, followup: deliver(inbox.nextTurn), steer: deliver(inbox.nextStep),
+      inject: record, status: 'idle', cancel: () => {}, whenIdle: async () => {}, session, model }))
   }
   const resolveAgent = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   const ctx = new Context()
-  const history = { read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} }
-  const services = { agents, llm: { resolveCallConfig: async (value: unknown) => value },
+  const services = { agents, sessionProjections, llm: { resolveCallConfig: async (value: unknown) => value },
     workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) },
-    sessionController: { create, resolveAgent, selectModel: async () => {}, rename: async () => {}, inspect: async () => ({ events: [] }) },
-    sessionPersistence: { flush: async () => {}, open: async () => history }, permissionPresets: { set: () => {} }, subprocess,
+    sessionController: { create, resolveAgent, rename: async () => {} }, sessions: { flush: async () => true },
+    sessionPersistence: { flush: async () => {}, open: async (id: SessionId) => readHandle(id) }, permissionPresets: { set: () => {} }, subprocess,
     webServer: { host: '127.0.0.1', port: 3082, register: () => () => {} } }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   const seed = new Store(join(directory, 'orchestrator.sqlite'))
@@ -149,7 +145,7 @@ async function start() {
   runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: allowed }, eval: { ...settings.eval, mode: 'auto' },
     sources: { ...settings.sources, feishu: feishuSource } })
   const run = async (sessionId: string, name: string, args: unknown) =>
-    await tools.get(sessionId)!.get(name)!.execute(args, { signal: new AbortController().signal }) as Record<string, unknown>
+    await executeBody(tools.get(sessionId)!.get(name)!, args) as Record<string, unknown>
   const stop = async () => { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
   return { ctx, runtime, agents, tools, sections, skills, inputs, run, stop }
 }
@@ -211,7 +207,7 @@ async function drive(host: Host) {
   await runtime.settings.save('policy', { ...policy, rules }, runtime.store.blockRevision('policy'), 'panel')
   // Worker b's turn ends: it is idle, as DSH says when it emits the event.
   host.agents.get(workerB)!.status = 'idle'
-  host.ctx.emit('agent/status', { agent: host.agents.get(workerB), status: 'idle' } as never)
+  eventsFor(host.ctx, workerB).emit('agent/status', { status: 'idle' })
   await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(b)!)?.report?.state).toBe('waiting'))
   runtime.engine.requestStatus(b)
   // Resume runs once the status request reached the worker (whose Assignment is then busy rather than settled), so it gets the recovery note.

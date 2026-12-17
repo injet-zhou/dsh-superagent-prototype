@@ -9,6 +9,7 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-api-settings-controller'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-permission-presets'
@@ -27,6 +28,7 @@ import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId, type WorkerSlots, type ExecutorHost } from '../executor/dsh.ts'
+import { killJobs } from '../executor/background.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -178,7 +180,7 @@ export class Runtime extends Service implements SourceHost {
           && !!options.applications?.()?.authorized(ticket.mandate, machine.repositoryId ?? 'default')),
         lifetime: this.lifetime, memory, observeExecution: (context, sessionId) => attestor.bind(context, sessionId),
         closing: () => this.closing(), environment, workerSandbox, isolationRequired: () => credentials.isolationRequired,
-        ...machine.scopedEnvironment ? { executionEnvironment } : {},
+        executionEnvironment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       const memoryHost = { context: ctx, store, effects, memory, lifetime: this.lifetime,
@@ -213,7 +215,7 @@ export class Runtime extends Service implements SourceHost {
           const mirrorPath = join(machine.stateDir, 'mirrors', `${dep.repository.replace(/[^A-Za-z0-9_.-]+/g, '_')}.git`)
           return managedMirrorCommand(mirrorPath, repositoryRemoteUrl(dep.repository, dep.github.provider, dep.github.baseUrl))
         },
-        workerSandbox, ...machine.scopedEnvironment ? { executionEnvironment: () => setup.executionEnvironment } : {} })
+        workerSandbox, executionEnvironment: () => setup.executionEnvironment })
       this.reviews = new Reviews({ context: ctx, store, effects, sessions, commands, slots: this.executor.slots, stateDir: machine.stateDir,
         repliedTo: trigger => repliedTo({ store, sources }, trigger),
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) }, get engine() { return runtime.engine },
@@ -280,8 +282,6 @@ export class Runtime extends Service implements SourceHost {
         this.setup.problem = problem
         this.ctx.logger.error('dsh-superagent repository %s failed during %s: %s', machine.repositoryId ?? 'default',
           this.startupStage, error instanceof Error ? error.stack ?? error.message : String(error))
-        // Setup may have succeeded before Session initialization failed; keep the panel, but release process-wide overrides now.
-        this.setup.restore()
         this.runtimeHealth.set({ state: 'error', detail: this.startupError, at: now() })
         this.stopped.abort()
       })
@@ -422,21 +422,24 @@ export class Runtime extends Service implements SourceHost {
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, get discordProblem() { return setup.discordProblem }, get wecomProblem() { return setup.wecomProblem },
       configured: () => runtime.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
-      checkSetup: () => runtime.checkSetup(), requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => runtime.checkSetup(), requestPass: () => { passes.request() }, models: () => this.ctx.modelController.catalog() }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
-    this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
-    this.wecomPairing.stopAll()
+    this.closingFlag = true
     try {
+      // Install waiters before cancellation, sandbox teardown or the first await can settle a job and wake its owner.
+      const workers = this.executor.shutdown()
+      const jobs = [this.masterId, ...this.reviews.activeIds()].map(id => killJobs(this.ctx, id, 'dsh-superagent stopped'))
+      const passes = this.passes.stop()
+      this.stopped.abort()
+      this.wecomPairing.stopAll()
       this.assessor.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
-      const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
-      for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
-      // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
-      await this.executor.shutdown()
+      const agents = ids.map(id => this.ctx.agents.get(SessionId(id))).filter((agent): agent is Agent => agent !== undefined)
+      for (const agent of agents) agent.cancel({ kind: 'disposed' }, { keepInbox: true })
+      await Promise.allSettled([workers, ...jobs, passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       await this.reviews.shutdown()
       await this.memoryAttestation.idle()
       await this.memoryProjection.idle()
@@ -446,7 +449,6 @@ export class Runtime extends Service implements SourceHost {
       await this.ctx.sessionPersistence.flush()
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.
-      this.setup.restore()
       try { this.store.close() } finally {
         const unreleased = (error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release its state directory lock: %s',
           String(error)) }

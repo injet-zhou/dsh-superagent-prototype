@@ -1,6 +1,6 @@
 /** On-demand accounting from durable Session events. No model calls or transcript content leave this module. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-compaction'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { workerSessionId } from '../executor/dsh.ts'
 import { KV } from '../kv.ts'
@@ -16,11 +16,6 @@ export function ticketSessions(store: Store, ticketId: string) {
   return ids
 }
 
-interface UsageEvent {
-  type: string
-  data: { usage?: TokenUsage; message?: { source?: { provider?: string; model?: string } }; provider?: string; model?: string }
-}
-
 export async function taskUsage(ctx: Context, ids: (string | undefined)[]) {
   let calls = 0, input = 0, output = 0, read = 0, write = 0
   let hasReads = false, hasWrites = false, partial = false, priced = true
@@ -28,12 +23,10 @@ export async function taskUsage(ctx: Context, ids: (string | undefined)[]) {
     if (!id) { partial = true; continue }
     try {
       await using handle = await ctx.sessionPersistence.open(SessionId(id), 'read')
-      for (let offset = Number(handle.inheritedEventCount ?? 0); ; ) {
+      for (let offset: number = handle.inheritedEventCount; ; ) {
         const { events } = await handle.read(offset, 128)
         if (!events.length) break
-        for (const event of events) {
-          // Compaction is an optional Harness plugin, so its event isn't always in the type registry.
-          const { type, data } = event as UsageEvent
+        for (const { type, data } of events) {
           if (type !== 'assistant/message' && type !== 'compaction/summary') continue
           const usage = data.usage
           if (!usage) { partial = true; continue }

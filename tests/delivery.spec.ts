@@ -3,6 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { expect, it, vi } from 'vitest'
+import { readHandle } from './fixtures/session.ts'
 import { AgentDelivery } from '../src/app/delivery.ts'
 
 function fixture(history: UserMessage[] = []) {
@@ -14,13 +15,15 @@ function fixture(history: UserMessage[] = []) {
   // Only the delivery-facing Agent methods participate in this fixture.
   const agent = { id: SessionId('delivery-test'), session: {}, inbox, steer, followup, inject: injected } as unknown as Agent
   const event = (message: UserMessage): SessionEvent => ({ type: 'user/message', seq: SessionSeq(0), time: 0, surfaceOp: 'append', data: message })
-  const read = vi.fn(async (offset: number, length: number) => ({ events: history.slice(offset, offset + length).map(event) }))
-  const close = vi.fn(async () => {})
-  const flush = vi.fn(async () => {})
-  const open = vi.fn(async () => ({ read, [Symbol.asyncDispose]: close }))
+  const handle = readHandle(agent.id, history.map((message, index) => ({ ...event(message), seq: SessionSeq(index) })))
+  const read = vi.spyOn(handle, 'read')
+  const close = vi.spyOn(handle, Symbol.asyncDispose)
+  const flush = vi.fn(async () => true)
+  const open = vi.fn(async () => handle)
   const agents = new Map([[agent.id, agent]])
   ctx.reflect.provide('agents', agents)
-  ctx.reflect.provide('sessionPersistence', { open, flush })
+  ctx.reflect.provide('sessionPersistence', { open })
+  ctx.reflect.provide('sessions', { flush })
   const delivery = new AgentDelivery(ctx)
   const signal = new AbortController()
   const send = (id = 'request', mode: 'queue' | 'steer' = 'steer') => delivery.send(agent, id, '{"event_id":"event"}', mode, signal.signal)
@@ -60,7 +63,7 @@ it.each(['pending', 'consumed', 'live'] as const)('recognizes legacy plugin iden
   const before = JSON.stringify(old)
   const f = fixture(location === 'consumed' ? [old] : [])
   if (location === 'pending') f.inbox.nextTurn.push(old)
-  if (location === 'live') f.read.mockImplementationOnce(async () => { f.consume(old); return { events: [] } })
+  if (location === 'live') f.read.mockImplementationOnce(async () => { f.consume(old); return { eventState: 'detached', events: [] } })
   await f.send()
   expect(f.steer).not.toHaveBeenCalled()
   expect(JSON.stringify(old)).toBe(before)
@@ -88,7 +91,7 @@ it.each(['pending', 'consumed'] as const)('recognizes legacy user RPC identity i
 
 it('retries a failed durability barrier without another delivery and permits concurrent retries', async () => {
   const f = fixture()
-  f.flush.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('disk busy'))
+  f.flush.mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('disk busy'))
   await expect(f.send()).rejects.toThrow('disk busy')
   f.consume(f.steer.mock.calls[0]![0])
   await Promise.all([f.send(), f.send()])
@@ -109,18 +112,18 @@ it('retries history failures and reads past the first page', async () => {
 it('keeps consumption that happens during the initial history read', async () => {
   const f = fixture()
   const old = createUserMessage({ content: [], source: { kind: 'user', rpcId: 'request' } })
-  f.read.mockImplementationOnce(async () => { f.consume(old); return { events: [] } })
+  f.read.mockImplementationOnce(async () => { f.consume(old); return { eventState: 'detached', events: [] } })
   await f.send()
   expect(f.steer).not.toHaveBeenCalled()
 })
 
 it('does not dispatch when cancelled or disposed during history loading', async () => {
   const cancelled = fixture()
-  cancelled.read.mockImplementationOnce(async () => { cancelled.signal.abort(); return { events: [] } })
+  cancelled.read.mockImplementationOnce(async () => { cancelled.signal.abort(); return { eventState: 'detached', events: [] } })
   await expect(cancelled.send()).rejects.toThrow()
   expect(cancelled.steer).not.toHaveBeenCalled()
   const disposed = fixture()
-  disposed.read.mockImplementationOnce(async () => { disposed.agents.clear(); return { events: [] } })
+  disposed.read.mockImplementationOnce(async () => { disposed.agents.clear(); return { eventState: 'detached', events: [] } })
   await expect(disposed.send()).rejects.toThrow('disposed')
   expect(disposed.steer).not.toHaveBeenCalled()
 })
@@ -143,4 +146,14 @@ it('tells whether the Session holds a message: one waiting in its inbox, one it 
   expect([f.inbox.nextStep.length, await f.holds('request')]).toEqual([0, true])
   const restored = fixture([f.steer.mock.calls[0]![0]])
   expect([await restored.holds('request'), await restored.holds('other')]).toEqual([true, false])
+})
+
+it('does not acknowledge a delivery without a per-session durability listener', async () => {
+  const f = fixture()
+  f.flush.mockResolvedValueOnce(false)
+  await expect(f.send()).rejects.toThrow('durability listener')
+  expect(f.steer).not.toHaveBeenCalled()
+  await f.send()
+  expect(f.flush).toHaveBeenLastCalledWith(f.agent.session)
+  expect(f.steer).toHaveBeenCalledOnce()
 })

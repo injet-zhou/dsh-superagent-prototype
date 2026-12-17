@@ -24,9 +24,7 @@ export async function readAdmissionImage(agent: Agent, commands: Commands, ref: 
   const messageId = z.string().regex(/^om_[a-zA-Z0-9_-]+$/).parse(ref.messageId)
   const attachments = agent.ctx.get('attachments')
   if (!attachments) throw new Error('Image reading is unavailable: no attachment service is mounted')
-  const route = agent.session.requestHeader()?.config
-  const provider = route?.provider ?? agent.options.provider
-  const model = route?.model ?? agent.options.model
+  const { provider, model } = agent.session.requestHeader()?.config ?? agent.model.current() ?? {}
   const llm = agent.ctx.get('llm')
   if (!llm || !provider || !model) throw new Error('Image reading is unavailable: the current model route is unresolved')
   const info = await llm.resolveModelInfo(provider, model, signal)

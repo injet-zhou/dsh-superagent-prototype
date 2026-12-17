@@ -1,6 +1,6 @@
 /** Independent PR review scheduling, isolated checkouts, result publication and worker feedback. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { mkdir, realpath, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { key, liveTicket, type Engine, type Ticket, type Trigger } from '../core/index.ts'
@@ -286,7 +286,7 @@ export class Reviews {
     if (this.stopping.has(sessionId)) return
     this.stopping.add(sessionId)
     this.track((async () => {
-      const agent = this.host.context.agents.get(sessionId as SessionId)
+      const agent = this.host.context.agents.get(SessionId(sessionId))
       try {
         await stopBackground(this.host.context, sessionId, 'Independent review ended')
       } finally {
@@ -312,7 +312,7 @@ export class Reviews {
     const attempt = Number(match?.[2])
     if (!run || run.id !== match?.[1] || !Number.isSafeInteger(attempt) || attempt > run.attempt) throw new Error('Invalid review checkout identity')
     if (this.launching.has(sessionId) || this.active.has(sessionId)) throw new Later('Review checkout is still in use')
-    const agent = this.host.context.agents.get(sessionId as SessionId)
+    const agent = this.host.context.agents.get(SessionId(sessionId))
     if (agent?.status === 'running' || runningJobs(this.host.context, sessionId).length) {
       try { await stopBackground(this.host.context, sessionId, 'Reclaiming independent review checkout') }
       finally {

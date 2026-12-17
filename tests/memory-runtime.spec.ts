@@ -10,7 +10,7 @@ import { testMachine } from './fixtures/deployment.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
 import { vi } from 'vitest'
 import { KV } from '../src/kv.ts'
-import type { Context } from '@deepseek-ai/cordis'
+import { toolExecution } from './fixtures/tools.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { deferred } from './fixtures/async.ts'
 import { installScopedEnvironment } from '../src/infra/scoped-environment.ts'
@@ -63,7 +63,7 @@ it('leaves default Workers and Router unchanged, then enables repository memory 
 
 it('keeps default, backend and frontend memory, scoped settings and health isolated even with the same note ID', async () => {
   const entries: { id: string; name: string; runtime: Runtime }[] = []
-  const h = await startRuntime(undefined, { scopedEnvironment: true }, { repositories: () => entries })
+  const h = await startRuntime(undefined, {}, { repositories: () => entries })
   entries.push({ id: 'default', name: 'Default', runtime: h.runtime })
   onTestFinished(async () => { for (const { runtime } of entries.slice(1).reverse()) await runtime.stop(); await h.stop() })
   for (const id of ['backend', 'frontend']) {
@@ -76,7 +76,7 @@ it('keeps default, backend and frontend memory, scoped settings and health isola
     seed.saveSettings({ ...h.runtime.store.settings(), sources: { github: { enabled: true, config: { repository: `acme/${id}`, cli } } } })
     seed.db.exec('DROP TABLE memory_note_fts; DROP TABLE memory_revision; DROP TABLE memory_evidence; DROP TABLE memory_capture_checkpoint; DROP TABLE memory_note')
     seed.set(KV.store.schema, 11); seed.close()
-    const runtime = new Runtime(h.ctx.isolate('orchestrator'), testMachine({ stateDir, repositoryId: id, scopedEnvironment: true }), vi.fn(), { http: false })
+    const runtime = new Runtime(h.ctx.isolate('orchestrator'), testMachine({ stateDir, repositoryId: id }), vi.fn(), { http: false })
     entries.push({ id, name: id, runtime }); await runtime.ready
     expect(runtime.configured()).toBe(true)
     expect(runtime.store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
@@ -106,20 +106,11 @@ it('keeps default, backend and frontend memory, scoped settings and health isola
 })
 
 it('keeps authorization, tool restrictions and repository environments installed while Memory changes and skills are delayed', async () => {
-  const h = await startRuntime(undefined, { scopedEnvironment: true })
+  const h = await startRuntime()
   onTestFinished(() => h.stop())
-  type Guard = Parameters<Context['tools']['guard']>[0]
-  type Restriction = Parameters<Context['tools']['restrict']>[0]
-  const guards = new Set<Guard>(), restrictions = new Set<Restriction>()
-  const create = h.controller.create.getMockImplementation()!
-  h.controller.create.mockImplementation(async args => {
-    await create(args)
-    const tools = h.ctx.agents.get(SessionId(args.sessionId))!.ctx.tools
-    vi.mocked(tools.guard).mockImplementation(guard => { guards.add(guard); return () => { guards.delete(guard) } })
-    vi.mocked(tools.restrict).mockImplementation(restriction => { restrictions.add(restriction); return () => { restrictions.delete(restriction) } })
-  })
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '检查隔离'))
-  const agent = h.ctx.agents.get(SessionId(sessionId))!, guard = [...guards][0]!, restriction = [...restrictions][0]!
+  const agent = h.ctx.agents.get(SessionId(sessionId))!
+  const check = () => agent.ctx.tools.checkGuards(toolExecution('bash', { command: 'pwd' }, agent))
   const originalAck = h.tools.get(sessionId)!.get('orchestrator_ack')
   const skills = deferred()
   const delayed = agent.ctx.inject(['skills'], async () => { await skills.promise })
@@ -130,20 +121,24 @@ it('keeps authorization, tool restrictions and repository environments installed
   try {
     for (const [revision, enabled] of [true, false, true].entries()) {
       expect((await h.api('PUT', 'settings/memory', { revision, value: { enabled } })).status).toBe(200)
-      await agent.ctx.waterfall('tools/execute', {} as never, async () => {
+      await agent.ctx.waterfall('tools/execute', toolExecution('bash', { command: 'pwd' }, agent), async () => {
         h.ctx.subprocess.spawn({ argv: ['probe'], cwd: '/', graceMs: 0, stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' } })
-        return { content: [] } as never
+        return { isError: false, value: {}, content: [] }
       })
-      const spec = launches.mock.calls.at(-1)![0] as { env?: NodeJS.ProcessEnv }
+      const spec = launches.mock.calls.at(-1)![0]
       expect(spec.env?.GIT_CONFIG_GLOBAL).toBe(workerGitConfig(h.directory))
       expect(spec.env?.DSH_SUPERAGENT_GITHUB_REPOSITORY).toBe('acme/widgets')
-      expect(guards.has(guard)).toBe(true)
-      expect(restrictions.has(restriction)).toBe(true)
+      expect(agent.ctx.tools.guard).toHaveBeenCalledOnce()
+      expect(check()).toBeUndefined()
+      expect(agent.ctx.tools.setRoot).toHaveBeenCalledOnce()
+      expect(agent.ctx.tools.get('wait_agent', agent)).toBeUndefined()
+      expect(agent.ctx.tools.get('orchestrator_memory_search', agent)).toBe(h.tools.get(sessionId)!.get('orchestrator_memory_search'))
+      expect(agent.ctx.tools.getAll(agent).some(tool => tool.name === 'orchestrator_memory_search')).toBe(enabled)
       expect(h.tools.get(sessionId)!.get('orchestrator_ack')).toBe(originalAck)
       expect(h.tools.get(sessionId)!.has('orchestrator_memory_search')).toBe(enabled)
       expect(initialize).not.toHaveBeenCalled()
     }
     h.runtime.engine.stopTicket(ticket.id)
-    expect(await guard({} as never)).toContain('Ticket ended')
+    expect(check()?.reason).toContain('Ticket ended')
   } finally { skills.resolve(); initialize.mockRestore(); await delayed.dispose(); restore() }
 })
