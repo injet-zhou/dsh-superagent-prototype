@@ -110,3 +110,30 @@ it('shows an attention badge without changing a tab label', async () => {
   expect(tabs[1]!.hasAttribute('data-badge')).toBe(false)
   act(() => { root.unmount() })
 })
+
+it('does not let JSX prop spreads clobber hardcoded type="button", aria-pressed, or aria-checked in controls.tsx', () => {
+  const source = readFileSync(join(process.cwd(), 'src/client/controls.tsx'), 'utf8')
+  const violations: string[] = []
+  for (const match of source.matchAll(/<([a-zA-Z][\w.]*)([^<>]*\{\.\.\.\w+\}[^<>]*)>/g)) {
+    const [, tag, attrs] = match
+    const spread = attrs!.indexOf('{...')
+    for (const guarded of ['type="button"', "type='button'", 'aria-pressed=', 'aria-checked=']) {
+      const pos = attrs!.indexOf(guarded)
+      if (pos >= 0 && pos < spread) violations.push(`<${tag}> spreads props after ${guarded}`)
+    }
+  }
+  expect(violations).toEqual([])
+})
+
+it('does not hide rendered numeric counts behind an overriding aria-label on buttons or Pills', () => {
+  const dir = join(process.cwd(), 'src/client')
+  const violations: string[] = []
+  for (const name of readdirSync(dir).filter(file => file.endsWith('.tsx'))) {
+    const source = readFileSync(join(dir, name), 'utf8')
+    for (const match of source.matchAll(/<(button|Pill)\b([^<>]*\baria-label\s*=[^<>]*)>([\s\S]*?)<\/\1>/g)) {
+      const [, tag, , body] = match
+      if (/\bdt-(?:pill-)?count\b/.test(body!)) violations.push(`${name}: <${tag} aria-label=...> hides rendered count child`)
+    }
+  }
+  expect(violations).toEqual([])
+})

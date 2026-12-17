@@ -1,49 +1,17 @@
 # Repository Guidelines
 
-## UI/UX
+Run `pnpm check` (typecheck, Vitest contract/unit suite, and `tsdown` build) to verify changes. Treat `src/` and `tests/` as the source of truth.
 
-1. **Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.**
-2. Put yourself in the shoes of a non-tech-savvy user. Can they complete the core flow and get what they need? Identify every point where they get stuck, where things feel unexplained, or where transitions between steps aren't seamless—then fix them all so the product is completely intuitive without documentation. Add short tooltips or hints only as an absolute last resort.
-3. Every line of copy should read like how a native speaker actually talks. Choose words intentionally rather than translating word-for-word.
-4. Whenever you display a number, make sure its meaning is instantly recognizable and easy to parse.
-5. Keep buttons, spacing, corner radii, dividers, modals, motion, and shadows consistent and restrained so they never distract.Reserve shadows exclusively for truly elevated elements like modals, and never nest cards inside cards.
+## UI/UX Judgment
 
-## Behavioral guidelines
+1. **Avoid unnecessary secondary labels and descriptions; let the layout explain itself.**
+2. Put yourself in the shoes of a non-tech-savvy user: identify every point where the core flow feels unexplained or rough and fix it so the product is intuitive without documentation. Add short tooltips or hints only as a last resort.
+3. Write natural, idiomatic English and Chinese copy rather than literal word-for-word translations.
+4. Every displayed number must be immediately recognizable, easy to parse, and equal the exact set it represents.
+5. Keep controls, spacing, corner radii, dividers, modals, and motion consistent and restrained so healthy states stay quiet and never distract.
 
-### 1. Think Before Coding
+## Engineering Restraint
 
-**Don't assume. Don't hide confusion. Surface tradeoffs.**
-
-Before implementing:
-- State your assumptions explicitly. If uncertain, ask.
-- If multiple interpretations exist, present them - don't pick silently.
-- If a simpler approach exists, say so. Push back when warranted.
-- If something is unclear, stop. Name what's confusing. Ask.
-
-### 2. Simplicity First
-
-**Minimum code that solves the problem. Nothing speculative.**
-
-- No features beyond what was asked.
-- No abstractions for single-use code.
-- No "flexibility" or "configurability" that wasn't requested.
-- No error handling for impossible scenarios.
-- If you write 200 lines and it could be 50, rewrite it.
-
-Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
-
-### 3. Surgical Changes
-
-**Touch only what you must. Clean up only your own mess.**
-
-When editing existing code:
-- Don't "improve" adjacent code, comments, or formatting.
-- Don't refactor things that aren't broken.
-- Match existing style, even if you'd do it differently.
-- If you notice unrelated dead code, mention it - don't delete it.
-
-When your changes create orphans:
-- Remove imports/variables/functions that YOUR changes made unused.
-- Don't remove pre-existing dead code unless asked.
-
-The test: Every changed line should trace directly to the user's request.
+1. **Think before coding**: surface assumptions, ambiguities, and simpler alternatives before editing.
+2. **Simplicity first**: write the minimum clean code that solves the request—no speculative abstractions, unrequested options, or over-engineering.
+3. **Surgical changes**: touch only what the request requires, match existing style, and clean up only orphans your own changes introduce.

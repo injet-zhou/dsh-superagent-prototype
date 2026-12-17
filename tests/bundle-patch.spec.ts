@@ -82,3 +82,15 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
     '@deepseek-ai/dsh-plugin-manager/tools', '@deepseek-ai/dsh-plugin-market/tools', '@deepseek-ai/dsh-tool-schedule', '@deepseek-ai/dsh-tool-goal',
     '@deepseek-ai/dsh-command-goal', '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc']) expect(names, name).not.toContain(name)
 })
+
+it('wires every *-watch entry consistently across tsdown.config.ts, package.json exports and cordis.patch.yml', async () => {
+  const root = join(import.meta.dirname, '..')
+  const tsdown = readFileSync(join(root, 'tsdown.config.ts'), 'utf8')
+  const watches = [...tsdown.matchAll(/['"]([a-z0-9-]+-watch)['"]\s*:/g)].map(match => match[1]!).sort()
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { exports: Record<string, string> }
+  const exported = Object.keys(pkg.exports).filter(key => key.endsWith('-watch')).map(key => key.slice(2)).sort()
+  const patchPlugins = (await patched()).map(row => row.name).filter(name => name.endsWith('-watch')).map(name => name.split('/')[1]!).sort()
+  expect(watches.length).toBeGreaterThan(0)
+  expect(exported).toEqual(watches)
+  expect(patchPlugins).toEqual(watches)
+})
