@@ -58,6 +58,7 @@ class WecomTransport implements WecomConnection {
   }
 
   get connected(): boolean { return this.state === 'ready' }
+  get secretFile(): string { return this.options.secretFile }
 
   connect(): Promise<void> {
     if (this.blocked) return Promise.reject(new Error(this.blocked))
@@ -231,8 +232,11 @@ export function wecomTransport(options: WecomConnectionOptions): WecomConnection
   return transport
 }
 
-/** Closes every shared connection; tests call it so one case cannot reuse another's socket. */
-export function resetWecomTransports(): void {
-  for (const transport of transports.values()) transport.disconnect()
-  transports.clear()
+/** Evict cached logins after credential changes, including sockets opened only by a check. */
+export function resetWecomTransports(secretFile?: string): void {
+  for (const [identity, transport] of transports) {
+    if (secretFile && transport.secretFile !== secretFile) continue
+    transport.disconnect()
+    transports.delete(identity)
+  }
 }

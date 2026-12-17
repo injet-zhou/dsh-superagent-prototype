@@ -2,6 +2,7 @@
 import { checkWorkspace } from './onboarding.ts'
 import { executionRoot } from './execution-environment.ts'
 import { CredentialStore } from '../infra/credentials.ts'
+import { WorkerSandbox } from '../infra/worker-sandbox.ts'
 import { WecomPairingManager } from '../infra/wecom-pairing.ts'
 import { managedMirrorCommand, repositoryRemoteUrl } from '../workspace.ts'
 import { Service, type Context } from '@deepseek-ai/cordis'
@@ -139,6 +140,13 @@ export class Runtime extends Service implements SourceHost {
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const credentials = this.credentials = options.credentials ?? new CredentialStore(machine.rootStateDir ?? machine.stateDir)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, credentials, restart, reload: () => this.reloadSetup() })
+      const sandbox = new WorkerSandbox()
+      this.lifetime.addEventListener('abort', () => sandbox.close(), { once: true })
+      const workerSandbox = async () => {
+        this.lifetime.throwIfAborted()
+        credentials.workerStarted()
+        if (credentials.isolationRequired) return sandbox.prepare(setup.deployment, executionRoot(store.settings(), machine.stateDir))
+      }
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
@@ -169,7 +177,8 @@ export class Runtime extends Service implements SourceHost {
         authorized: ticket => ticket.mandate.basis.via !== 'application' || (store.settings().sources[ticket.mandate.actor.source]?.enabled !== false && !store.settings().paused
           && !!options.applications?.()?.authorized(ticket.mandate, machine.repositoryId ?? 'default')),
         lifetime: this.lifetime, memory, observeExecution: (context, sessionId) => attestor.bind(context, sessionId),
-        closing: () => this.closing(), environment, ...machine.scopedEnvironment ? { executionEnvironment } : {},
+        closing: () => this.closing(), environment, workerSandbox, isolationRequired: () => credentials.isolationRequired,
+        ...machine.scopedEnvironment ? { executionEnvironment } : {},
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       const memoryHost = { context: ctx, store, effects, memory, lifetime: this.lifetime,
@@ -204,7 +213,7 @@ export class Runtime extends Service implements SourceHost {
           const mirrorPath = join(machine.stateDir, 'mirrors', `${dep.repository.replace(/[^A-Za-z0-9_.-]+/g, '_')}.git`)
           return managedMirrorCommand(mirrorPath, repositoryRemoteUrl(dep.repository, dep.github.provider, dep.github.baseUrl))
         },
-        ...machine.scopedEnvironment ? { executionEnvironment: () => setup.executionEnvironment } : {} })
+        workerSandbox, ...machine.scopedEnvironment ? { executionEnvironment: () => setup.executionEnvironment } : {} })
       this.reviews = new Reviews({ context: ctx, store, effects, sessions, commands, slots: this.executor.slots, stateDir: machine.stateDir,
         repliedTo: trigger => repliedTo({ store, sources }, trigger),
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) }, get engine() { return runtime.engine },
@@ -393,6 +402,7 @@ export class Runtime extends Service implements SourceHost {
     const { store, sources, prompts, sessions, settings, engine, executor, machine, masterId, sourceLinks, setup, passes, credentials, wecomPairing } = this
     return { store, sources, prompts, sessions, settings, engine, executor, memory: this.memory, machine, masterId, sourceLinks,
       credentials, wecomPairing,
+      reloadSetup: changed => this.reloadSetup(changed),
       probe: () => setup.probe(),
       lifetime: this.lifetime,
       peers: () => (this.options.repositories?.() ?? [])

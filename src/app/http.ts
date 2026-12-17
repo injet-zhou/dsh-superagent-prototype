@@ -33,8 +33,9 @@ import { MemoryBrowse, MemoryId, MemoryReview } from './memory/types.ts'
 import { MemoryConflict } from './memory/store.ts'
 import { ApplicationInvalid, ApplicationMissing } from './applications/service.ts'
 import { taskUsage, ticketSessions } from './usage.ts'
-import { CredentialKindSchema, type CredentialStore } from '../infra/credentials.ts'
+import { CredentialIsolationError, CredentialKindSchema, type CredentialStore } from '../infra/credentials.ts'
 import type { WecomPairingManager } from '../infra/wecom-pairing.ts'
+import { resetWecomTransports } from '../infra/wecom.ts'
 import { resolveWecomBot, type Probe } from '../deployment.ts'
 import { checkSource, discoverSource, type PeerRepositorySnapshot } from './source-probe.ts'
 import { recentFilteredTriggers, simulatePolicy } from './simulator.ts'
@@ -43,6 +44,7 @@ import { computeReadiness } from './readiness.ts'
 export interface HttpHost {
   applications?: () => import('./applications/service.ts').Applications | undefined
   readonly credentials?: CredentialStore
+  reloadSetup?(changedSources: readonly string[]): Promise<boolean>
   readonly wecomPairing?: WecomPairingManager
   probe?(): Probe
   readonly lifetime?: AbortSignal
@@ -104,6 +106,7 @@ export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number):
 }
 /** Maps errors to HTTP status codes and structured payloads that the panel localizes in the interface language. */
 function failure(error: unknown): [number, Record<string, unknown>] {
+  if (error instanceof CredentialIsolationError) return [503, { error: error.message }]
   if (error instanceof ApplicationMissing) return [404, { error: error.message }]
   if (error instanceof ApplicationInvalid) return [400, { error: error.message }]
   if (error instanceof z.ZodError) {
@@ -177,8 +180,21 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'memory']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
-function routes(ctx: Context, runtime: HttpHost, catalog: () => ApiResponse<'GET repositories'>): Routes {
+type RepositoryHosts = () => readonly { id: string; name: string; host?: HttpHost; error?: string }[]
+
+function routes(ctx: Context, runtime: HttpHost, catalog: () => ApiResponse<'GET repositories'>, repositories: RepositoryHosts): Routes {
   const { store } = runtime
+  const reloadCredential = async (id: string) => {
+    await Promise.all(repositories().map(async ({ host }) => {
+      if (!host?.reloadSetup || host.lifetime?.aborted) return
+      const changed = Object.entries(host.store.settings().sources)
+        .filter(([kind, source]) => (kind === 'github' || source.enabled) && source.config.credentialId === id)
+        .map(([kind]) => kind)
+      if (!changed.length) return
+      await host.ready
+      await host.reloadSetup(changed)
+    }))
+  }
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   const memory = () => { if (!runtime.memory) throw new RouteError(503, 'Repository memory is unavailable'); return runtime.memory }
@@ -264,11 +280,20 @@ function routes(ctx: Context, runtime: HttpHost, catalog: () => ApiResponse<'GET
     },
     'POST credentials': async ({ body }) => {
       if (!runtime.credentials) throw new RouteError(503, 'Credential store unavailable')
-      return runtime.credentials.save(await body())
+      const saved = await runtime.credentials.save(await body())
+      // Shared consumers can otherwise keep an old login alive through a same-ID secret rotation.
+      if (saved.kind === 'wecom') resetWecomTransports(runtime.credentials.secretFile(saved.id))
+      await reloadCredential(saved.id)
+      return saved
     },
     'DELETE credentials/:id': async ({ params }) => {
       if (!runtime.credentials) throw new RouteError(503, 'Credential store unavailable')
-      return { deleted: await runtime.credentials.remove(params.id) }
+      const deleted = await runtime.credentials.remove(params.id)
+      if (deleted) {
+        resetWecomTransports(runtime.credentials.secretFile(params.id))
+        await reloadCredential(params.id)
+      }
+      return { deleted }
     },
     'PUT settings/batch': async ({ body }) => {
       const request = z.object({ items: z.array(z.object({ block: SettingsBlockSchema, value: z.unknown(), revision: z.number().int().nonnegative() })).min(1) }).parse(await body())
@@ -388,7 +413,7 @@ function match(table: Routes, method: string, segments: string[]) {
   return undefined
 }
 export function registerHttp(ctx: Context, runtime: HttpHost,
-  repositories: () => readonly { id: string; name: string; host?: HttpHost; error?: string }[] = () => [{ id: 'default', name: 'Default', host: runtime }]): () => void {
+  repositories: RepositoryHosts = () => [{ id: 'default', name: 'Default', host: runtime }]): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const catalog = (): ApiResponse<'GET repositories'> => {
     let complete = true
@@ -424,7 +449,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost,
       + (runtime.applications?.()?.runningIds().length ?? 0), maxWorkers: primary.maxWorkers } : undefined
     return entries.map(entry => ({ ...entry, ...globalLoad ? { globalLoad } : {} }))
   }
-  const table = routes(ctx, runtime, catalog)
+  const table = routes(ctx, runtime, catalog, repositories)
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
@@ -439,7 +464,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost,
         if (entry && !entry.host) throw new RouteError(503, entry.error ?? 'Repository is still initializing')
         const selected = entry?.host ?? runtime
         if (req.method !== 'GET' && selected.repositoryHealth?.runtime?.state === 'starting') throw new RouteError(503, 'Repository setup is still running; retry after it finishes')
-        const route = match(selected === runtime ? table : routes(ctx, selected, catalog), req.method ?? 'GET', path.split('/'))
+        const route = match(selected === runtime ? table : routes(ctx, selected, catalog, repositories), req.method ?? 'GET', path.split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
         json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))

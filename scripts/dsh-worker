@@ -1,0 +1,49 @@
+#!/run/dsh/node
+// Runs inside the worker's private namespaces. Only the host broker has account credentials.
+const { spawn } = require('node:child_process')
+const { readFileSync } = require('node:fs')
+const { request } = require('node:http')
+const { connect, createServer } = require('node:net')
+const { basename } = require('node:path')
+const socketPath = '/run/dsh/repository'
+
+if (basename(process.argv[1]) === 'worker') {
+  // Git speaks HTTP on the private loopback interface. Relay the stream to the repository socket.
+  const server = createServer(client => {
+    const upstream = connect(socketPath)
+    client.on('error', () => upstream.destroy())
+    upstream.on('error', () => client.destroy())
+    client.pipe(upstream).pipe(client)
+  })
+  server.listen(0, '127.0.0.1', () => {
+    const [, , remote, program, ...args] = process.argv
+    process.env.GIT_CONFIG_COUNT = '1'
+    process.env.GIT_CONFIG_KEY_0 = 'url.http://127.0.0.1:' + server.address().port + '/.insteadOf'
+    process.env.GIT_CONFIG_VALUE_0 = remote
+    const child = spawn(program, args, { stdio: 'inherit' })
+    child.on('error', () => process.exit(127))
+    child.on('exit', code => process.exit(code ?? 1))
+  })
+} else {
+  const [, , command, ...args] = process.argv
+  if (command !== 'api') {
+    console.error('Use api with a path in the configured repository.')
+    process.exit(1)
+  }
+  let input
+  const index = args.indexOf('--input')
+  if (index >= 0) {
+    const file = args[index + 1]
+    input = readFileSync(file === '-' ? 0 : file, 'utf8')
+    args.splice(index, 2)
+  }
+  const req = request({ socketPath, method: 'POST', path: '/api' }, response => {
+    if (response.statusCode !== 200) {
+      console.error('Repository API call failed or is outside the authorized scope.')
+      process.exitCode = 1
+    }
+    response.pipe(process.stdout)
+  })
+  req.on('error', () => process.exit(1))
+  req.end(JSON.stringify({ args, input }))
+}

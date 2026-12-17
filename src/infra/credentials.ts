@@ -4,7 +4,7 @@
  * settings history, HTTP responses, worker `env`, or worker `argv`.
  */
 import { randomBytes } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -110,6 +110,8 @@ const isEexist = (error: unknown): boolean =>
  */
 export class CredentialStore {
   readonly dir: string
+  private isolated: boolean
+  private legacyWorkerStarted = false
   private readonly indexPath: string
   private readonly indexLockPath: string
   private readonly binDir: string
@@ -119,11 +121,19 @@ export class CredentialStore {
   private readonly knownSecrets = new Set<string>()
   private loadedSecrets = false
 
-  constructor(rootStateDir: string) {
+  constructor(rootStateDir: string, private readonly verifyIsolation?: () => Promise<void>) {
     this.dir = join(rootStateDir, 'credentials')
+    this.isolated = existsSync(this.dir)
     this.indexPath = join(this.dir, 'index.json')
     this.indexLockPath = join(this.dir, 'index.json.lock')
     this.binDir = join(this.dir, 'bin')
+  }
+
+  /** Once enabled this applies to all repositories, including those without a credential of their own. */
+  get isolationRequired(): boolean { return this.isolated }
+
+  workerStarted(): void {
+    if (!this.isolated) this.legacyWorkerStarted = true
   }
 
   /** Lists all managed credentials as safe metadata (never returns secret values). */
@@ -176,6 +186,15 @@ export class CredentialStore {
    */
   async save(raw: unknown): Promise<CredentialMeta> {
     const input = CredentialSaveSchema.parse(raw)
+    await this.verifyIsolation?.().catch(() => {
+      throw new CredentialIsolationError('Managed credentials require /usr/bin/bwrap and permission to create Linux user and network namespaces.')
+    })
+    // A previously launched shell may still have unrestricted background descendants.
+    this.isolated = true
+    if (this.legacyWorkerStarted) {
+      await mkdir(this.dir, { recursive: true, mode: 0o700 })
+      throw new CredentialIsolationError('Restart the service before adding the first managed credential to a deployment that has run unsandboxed workers.')
+    }
     return this.withWriteLock(async () => {
       await mkdir(this.dir, { recursive: true, mode: 0o700 })
       if (process.platform !== 'win32') await chmod(this.dir, 0o700).catch(() => {})
@@ -419,3 +438,6 @@ export class CredentialStore {
     }
   }
 }
+
+/** An operator action needed before credentials can safely be accepted. */
+export class CredentialIsolationError extends Error {}

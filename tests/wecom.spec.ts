@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer, type WebSocket } from 'ws'
+import { WSClient } from '@wecom/aibot-node-sdk'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +10,8 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { Store } from '../src/app/store.ts'
 import { Commands } from '../src/infra/commands.ts'
+import { CredentialStore } from '../src/infra/credentials.ts'
+import { checkSource } from '../src/app/source-probe.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
@@ -328,6 +331,21 @@ describe('wecom transport', () => {
     writeFileSync(secretFile, JSON.stringify({ botId: 'bot1', secret: 's3cret' }), { mode: 0o600 })
     return secretFile
   }
+  it('checks the active robot without opening a second client or disconnecting consumers', async () => {
+    const bot = { botId: 'bot1', secretFile: secret() }
+    const active = wecomTransport(bot)
+    const connect = vi.spyOn(active, 'connect').mockResolvedValue()
+    const disconnect = vi.spyOn(active, 'disconnect')
+    const login = vi.spyOn(WSClient.prototype, 'connect').mockImplementation(() => { throw new Error('Competing login') })
+    try {
+      const checked = await checkSource({ repositoryId: 'default', credentials: new CredentialStore(directory()),
+        lifetime: new AbortController().signal, machine: testDeployment(), peers: () => [], probe: vi.fn() }, 'wecom', bot)
+      expect(checked).toMatchObject({ ok: true, identity: 'bot1' })
+      expect(connect).toHaveBeenCalledOnce()
+      expect(login).not.toHaveBeenCalled()
+      expect(disconnect).not.toHaveBeenCalled()
+    } finally { login.mockRestore(); connect.mockRestore(); disconnect.mockRestore() }
+  })
   const listening = async (server: WebSocketServer): Promise<number> => {
     await new Promise<void>(resolve => server.once('listening', resolve))
     return (server.address() as { port: number }).port

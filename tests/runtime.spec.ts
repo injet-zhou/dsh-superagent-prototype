@@ -54,9 +54,10 @@ let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
-async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
+async function api(method: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }> {
   let status = 0, text = ''
-  const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' } }
+  const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' },
+    async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(JSON.stringify(body)) } }
   await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
   return { status, body: JSON.parse(text) }
 }
@@ -930,6 +931,22 @@ it('lets only the panel change the execution environment, since it decides what 
   expect(await save({ prepare: 'true' }, 'panel')).toMatchObject({ saved: true })
   expectTypeOf(runtime.settings.save).parameter(3).toEqualTypeOf<SettingsOrigin>()
   expectTypeOf(runtime.settings.pause).parameter(1).toEqualTypeOf<SettingsOrigin>()
+})
+
+it('reloads a managed robot after rotation without another settings save', async () => {
+  const robot = { kind: 'wecom', label: 'Team', botId: 'first', secret: 'old-secret' }
+  const { id } = await runtime.credentials.save(robot)
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, sources: { ...settings.sources, wecom: { enabled: true, config: { credentialId: id } } } })
+  await runtime.reloadSetup()
+  expect(runtime.deployment.wecom?.botId).toBe('first')
+  const reload = vi.fn()
+  runtime.onReload(reload)
+  expect(await api('POST', 'credentials', { ...robot, id, botId: 'second', secret: 'new-secret' }))
+    .toMatchObject({ status: 200, body: { id, botId: 'second' } })
+  expect(runtime.deployment.wecom?.botId).toBe('second')
+  expect(reload).toHaveBeenCalledExactlyOnceWith(['wecom'])
+  expect(restarts).not.toHaveBeenCalled()
 })
 
 it('checks a changed account CLI before saving it, reloads it in place, and lets only the panel change it', async () => {

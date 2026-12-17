@@ -12,6 +12,7 @@ import { installScopedEnvironment } from './infra/scoped-environment.ts'
 import { assertRepositoryIsolation } from './app/repository-isolation.ts'
 import { Applications } from './app/applications/service.ts'
 import { CredentialStore } from './infra/credentials.ts'
+import { verifyWorkerIsolation } from './infra/worker-sandbox.ts'
 
 export const name = 'dsh-superagent'
 export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
@@ -34,7 +35,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     if (!/^[a-z][a-z0-9-]{0,47}$/.test(entry.id) || ids.has(entry.id)) throw new Error(`Invalid or duplicate repository id: ${entry.id}`)
     ids.add(entry.id)
   }
-  const credentials = new CredentialStore(machine.stateDir)
+  const credentials = new CredentialStore(machine.stateDir, verifyWorkerIsolation)
   // The management panel provides its own settings UI, so disable DSH's auto-generated settings page.
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
   const restart = (): void => {
@@ -72,7 +73,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     return false
   }
   // Always use scoped environments so single-repo and multi-repo behave identically and adding a repo never restarts default.
-  const restore = installScopedEnvironment(ctx.subprocess, id => !!applications?.isManaged(id) || managedSession(id))
+  const restore = installScopedEnvironment(ctx.subprocess, managedSession, () => credentials.isolationRequired)
   const slots = new WorkerSlots(() => [...repositories.flatMap(entry => entry.runtime?.executor.activeTicketIds() ?? []), ...applications?.runningIds() ?? []],
     () => repositories[0]!.runtime?.store.settings().executor.maxWorkers ?? 0, () => isMulti() || applications?.hasApplications() ? 0 : 1)
   const globalLoad = () => ({ running: repositories.reduce((n, entry) => n + (entry.runtime?.executor.activeCount() ?? 0), 0) + (applications?.runningIds().length ?? 0),

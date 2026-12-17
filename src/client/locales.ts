@@ -23,7 +23,7 @@ const TEXT = {
   credentialRotate: ['轮换', 'Rotate'],
   credentialDelete: ['删除', 'Delete'],
   credentialDeleteConfirm: ['删除凭据“{label}”？引用该凭据的来源将无法继续认证。', 'Delete credential "{label}"? Sources referencing it will no longer authenticate.'],
-  credentialWriteOnlyHint: ['凭据仅保存在宿主机 0600 私有文件中，不会写入数据库或再次回显。', 'Stored only in a host-local 0600 file; never written to SQLite or shown again.'],
+  credentialWriteOnlyHint: ['密钥保存在宿主机上，保存后无法查看。所有仓库的工单都将在 Linux Bubblewrap 沙箱中运行，只能通过 Git 和仓库 API 联网。', 'Secrets stay on the host and cannot be viewed after saving. All repositories will run tickets in Linux Bubblewrap with network access limited to Git and the repository API.'],
   checkConnection: ['实时检测', 'Check connection'],
   discoverResources: ['自动发现', 'Discover'],
   discoverEmpty: ['未发现可接入项。', 'No resources discovered.'],

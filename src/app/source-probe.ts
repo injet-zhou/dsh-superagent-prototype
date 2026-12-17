@@ -124,7 +124,8 @@ export async function checkSource(host: SourceProbeHost, sourceId: string, rawCo
       const bot = await resolveWecomBot(rawConfig, host.credentials)
       if (!bot) return { ok: false, summary: 'No WeCom robot credential configured', checks: [{ id: 'auth', ok: false, label: 'WeCom credential missing' }] }
       checks.push({ id: 'secret', ok: true, label: 'Robot credentials valid', detail: bot.botId })
-      const transport = wecomTransport({ botId: bot.botId, secretFile: bot.secretFile, ...(bot.wsUrl ? { wsUrl: bot.wsUrl } : {}), connectTimeoutMs: 10_000 })
+      // The authentication timeout is part of the pool key. A second login would evict the live source.
+      const transport = wecomTransport(bot)
       try {
         await transport.connect()
         checks.push({ id: 'ws', ok: true, label: 'WebSocket authenticated', detail: bot.wsUrl || 'wss://openws.work.weixin.qq.com' })
