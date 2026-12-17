@@ -1,39 +1,143 @@
-/** Source status view (health, filtered Triggers, dropped replies) and Source settings cards. */
-import { useEffect, useState } from 'react'
-import type { FieldSpec } from '../sources/kind.ts'
-import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
+/** Source status view (health, filtered Triggers, dropped replies) and channel-cohesive Source settings cards. */
+import { useEffect, useState, type FormEvent } from 'react'
+import type { CredentialKind } from '../infra/credentials.ts'
+import type { DiscoveredResource, FieldSpec } from '../sources/kind.ts'
+import { usePoll, type DroppedReply, type Settings, type SourceStatusRow, type SourceView } from './api.ts'
 import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { sourceMark } from './marks.ts'
+import { CheckDiscoverBar, CredentialPicker, WecomLivePairing } from './provisioning.tsx'
 import { usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { CheckSetupButton, Hint, LabelValue, LoadState, SetupMessage, StatusHead, When } from './widgets.tsx'
 
+const LEGACY_CREDENTIAL_KEYS = new Set(['cli', 'tokenFile', 'secretFile', 'wsUrl', 'proxyUrl'])
+
+function credentialKindFor(sourceId: string, config: Record<string, unknown>): CredentialKind | undefined {
+  if (sourceId === 'github') {
+    const provider = config.provider
+    return provider === 'gitea' || provider === 'gitlab' ? provider : 'github'
+  }
+  if (sourceId === 'discord' || sourceId === 'wecom' || sourceId === 'feishu') return sourceId
+  return undefined
+}
+
 function SourceCard({ source }: { source: SourceView }) {
   const { t, call } = usePanel()
-  const { running } = usePanelData()
-  const { reload } = useSettings()
+  const { settings, reload } = useSettings()
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchError, setBatchError] = useState('')
+
   const refreshLabels = async () => { const { added } = await call('POST sources/:id/labels',
     { id: source.id }); await reload(); return added }
   const draft = useBlockDraft(`source:${source.id}`, source.value, source.revision)
+  const savedAllowed = settings.blocks.policy.value.sources[source.id]?.allowed ?? []
+  const [allowedDraft, setAllowedDraft] = useState<Settings['policy']['sources'][string]['allowed'] | undefined>(undefined)
+  useEffect(() => { setAllowedDraft(undefined) }, [settings.blocks.policy.revision, source.id])
+
   const value = draft.value
   const { problem, value: saved } = source
   const changed = (key: string) => String(value.config[key] ?? '') !== String(saved.config[key] ?? '')
-  // Saving a modified setup-sensitive field restarts dsh-superagent, interrupting running Assignments.
-  const optionalBot = source.id === 'feishu' || source.id === 'discord' || source.id === 'wecom'
-  const restarts = draft.dirty && (optionalBot && value.enabled !== saved.enabled || (value.enabled || !optionalBot) && source.restarts.some(changed))
   const description = localized(t, source.description)
-  // Hide derived facts for unsaved field edits until the new value is saved.
+
+  const credKind = credentialKindFor(source.id, value.config)
+  const currentAllowed = allowedDraft ?? savedAllowed
+  const allowedDirty = allowedDraft !== undefined && JSON.stringify(allowedDraft) !== JSON.stringify(savedAllowed)
+  const allowedField = source.policy?.fields.find(spec => spec.key === 'allowed')
+
   const field = (spec: FieldSpec) => <SourceField key={spec.key} field={spec} value={value.config[spec.key]} saved={saved.config[spec.key]}
     labels={source.labels}
     refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
     onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
-  const advanced = source.fields.filter(spec => spec.advanced)
-  return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
-    <Fields disabled={draft.busy}>
+
+  const primaryFields = source.fields.filter(spec => !spec.advanced && !LEGACY_CREDENTIAL_KEYS.has(spec.key))
+  const advancedFields = source.fields.filter(spec => spec.advanced || LEGACY_CREDENTIAL_KEYS.has(spec.key))
+
+  const handleDiscoverPick = (item: DiscoveredResource) => {
+    if (source.id === 'github') {
+      draft.edit({ ...value, enabled: true, config: { ...value.config, repository: item.id } })
+    } else if (source.id === 'discord') {
+      const channels = (value.config.channels ?? []) as { channelId: string; listen?: string; name?: string }[]
+      if (!channels.some(ch => ch.channelId === item.id)) {
+        draft.edit({ ...value, enabled: true, config: { ...value.config, channels: [...channels, { channelId: item.id, listen: 'mentions' }] } })
+      }
+    } else if (source.id === 'feishu') {
+      const chats = (value.config.chats ?? []) as { chatId: string; listen?: string; name?: string }[]
+      if (!chats.some(ch => ch.chatId === item.id)) {
+        draft.edit({ ...value, enabled: true, config: { ...value.config, chats: [...chats, { chatId: item.id, listen: 'mentions' }] } })
+      }
+    } else if (source.id === 'wecom') {
+      const chats = (value.config.chats ?? []) as { chatId: string; name?: string }[]
+      if (!chats.some(ch => ch.chatId === item.id)) {
+        draft.edit({ ...value, enabled: true, config: { ...value.config, chats: [...chats, { chatId: item.id }] } })
+      }
+    }
+  }
+
+  const anyDirty = draft.dirty || allowedDirty
+  const busy = draft.busy || batchBusy
+
+  const onSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    setBatchError('')
+    const latestPolicy = settings.blocks.policy.value
+    const mergedPolicy = allowedDirty ? {
+      ...latestPolicy,
+      sources: {
+        ...latestPolicy.sources,
+        [source.id]: {
+          ...(latestPolicy.sources[source.id] ?? { allowed: [], admission: {} }),
+          allowed: currentAllowed,
+        },
+      },
+    } : undefined
+    if (draft.dirty && mergedPolicy) {
+      setBatchBusy(true)
+      try {
+        const res = await call('PUT settings/batch', {
+          body: {
+            items: [
+              { block: `source:${source.id}`, value: draft.value, revision: source.revision },
+              { block: 'policy', value: mergedPolicy, revision: settings.blocks.policy.revision },
+            ],
+          },
+        })
+        setAllowedDraft(undefined)
+        await reload()
+        if (res.reloaded === false && res.reload_error) setBatchError(res.reload_error)
+      } catch (err) {
+        setBatchError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setBatchBusy(false)
+      }
+      return
+    }
+    if (draft.dirty) {
+      await draft.submit(event)
+      return
+    }
+    if (mergedPolicy) {
+      setBatchBusy(true)
+      try {
+        await call('PUT settings/:block', {
+          block: 'policy',
+          body: { value: mergedPolicy, revision: settings.blocks.policy.revision },
+        })
+        setAllowedDraft(undefined)
+        await reload()
+      } catch (err) {
+        setBatchError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setBatchBusy(false)
+      }
+    }
+  }
+
+  return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void onSubmit(event) }}>
+    <Fields disabled={busy}>
       <div className="dt-card-head">
         <div className="dt-row-main">
           <div className="dt-row-title">
@@ -48,14 +152,68 @@ function SourceCard({ source }: { source: SourceView }) {
         <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
       </div>}
       {!source.installed && <Hint>{t('sourceNotInstalledHint')}</Hint>}
-      {source.installed && source.fields.filter(spec => !spec.advanced).map(field)}
-      {source.installed && advanced.length > 0 && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advancedOpen}
+      {source.installed && credKind && (
+        <CredentialPicker
+          kind={credKind}
+          value={String(value.config.credentialId ?? '')}
+          onChange={(credentialId, meta) => draft.edit({
+            ...value,
+            config: {
+              ...value.config,
+              credentialId,
+              ...(credKind === 'gitea' || credKind === 'gitlab' ? { baseUrl: meta?.baseUrl ?? '' } : {}),
+              ...(credKind === 'discord' ? { proxyUrl: meta?.proxyUrl ?? '' } : {}),
+              ...(credKind === 'wecom' ? { wsUrl: meta?.wsUrl ?? '' } : {}),
+            },
+          })}
+        />
+      )}
+      {source.installed && primaryFields.map(field)}
+      {source.installed && (
+        <CheckDiscoverBar
+          sourceId={source.id}
+          config={value.config}
+          onPick={handleDiscoverPick}
+          showDiscover={source.id !== 'wecom'}
+        />
+      )}
+      {source.installed && source.id === 'wecom' && (
+        <WecomLivePairing
+          config={value.config}
+          allowed={currentAllowed}
+          onBind={chatId => {
+            const chats = (value.config.chats ?? []) as { chatId: string }[]
+            if (!chats.some(c => c.chatId === chatId)) draft.edit({ ...value, config: { ...value.config, chats: [...chats, { chatId }] } })
+          }}
+          onAllow={id => {
+            if (!currentAllowed.some(p => p.id === id)) {
+              setAllowedDraft([...currentAllowed, { id }])
+            }
+          }}
+        />
+      )}
+      {source.installed && allowedField && (
+        <SourceField
+          field={{ ...allowedField, label: { zh: t('channelAllowedSenders'), en: 'Allowed senders' } }}
+          value={currentAllowed}
+          saved={savedAllowed}
+          labels={source.labels}
+          fact={undefined}
+          onChange={allowed => setAllowedDraft(allowed as typeof currentAllowed)}
+        />
+      )}
+      {source.installed && advancedFields.length > 0 && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advancedOpen}
         onToggle={() => setAdvancedOpen(!advancedOpen)}>
-        <div className="dt-disclosure-body">{advanced.map(field)}</div>
+        <div className="dt-disclosure-body">{advancedFields.map(field)}</div>
       </DisclosureRow>}
     </Fields>
-    <SaveBar {...draft} status={restarts && running > 0 ? t('restartInterrupts', { count: running }) : undefined}
-      onDiscard={draft.discard} />
+    {batchError && <p className="dt-error" role="alert">{batchError}</p>}
+    <SaveBar
+      {...draft}
+      dirty={anyDirty}
+      busy={busy}
+      onDiscard={() => { draft.discard(); setAllowedDraft(undefined); setBatchError('') }}
+    />
   </form>
 }
 

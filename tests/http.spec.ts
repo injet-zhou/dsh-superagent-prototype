@@ -19,7 +19,7 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
     const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
       value]) => value !== undefined))
-    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
+    const req = { method, url: path.startsWith('/') ? path : `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
     await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
@@ -32,6 +32,23 @@ function catalogHost() {
     configured: () => true, deployment: { repository: 'acme/widgets' }, globalLoad: vi.fn(() => { throw new Error('Must reuse the catalog snapshot') }) }
   return { host, settings }
 }
+
+it('rotates a shared robot from a scoped route and reloads just its enabled consumers', async () => {
+  const id = 'cred_0123456789abcdef'
+  const saved = { kind: 'wecom', id, botId: 'replacement' }
+  const credentials = { save: vi.fn(async () => saved), secretFile: () => '/private/robot.json' }
+  const hosts = ['default', 'backend', 'other', 'disabled'].map(name => {
+    const source = { enabled: name !== 'disabled', config: { credentialId: name === 'other' ? 'cred_fedcba9876543210' : id } }
+    const settings = SettingsSchema.parse({ sources: { wecom: source } })
+    const host = { store: { settings: () => settings }, credentials, ready: Promise.resolve(), reloadSetup: vi.fn(async () => true) }
+    return { id: name, name, host: host as unknown as HttpHost }
+  })
+  const call = serve(hosts[0]!.host, '127.0.0.1', () => hosts)
+  expect(await call('POST', '/orchestrator/repositories/backend/api/credentials', { ...saved, label: 'Team', secret: 'replacement-secret' }))
+    .toEqual({ status: 200, body: saved })
+  for (const entry of hosts.slice(0, 2)) expect(entry.host.reloadSetup).toHaveBeenCalledExactlyOnceWith(['wecom'])
+  for (const entry of hosts.slice(2)) expect(entry.host.reloadSetup).not.toHaveBeenCalled()
+})
 
 it('reads each repository once and derives global usage from the same snapshots', async () => {
   const hosts = Array.from({ length: 4 }, catalogHost)

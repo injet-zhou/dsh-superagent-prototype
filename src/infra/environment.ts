@@ -11,6 +11,7 @@ import type { Deployment } from '../deployment.ts'
 import { SetupError } from '../setup.ts'
 import { CliError, commandError } from './commands.ts'
 import { withExecutionEnvironment } from './scoped-environment.ts'
+import type { Sandbox } from './worker-sandbox.ts'
 import { scrubbedParentEnv, SENSITIVE_ENV_PATTERN } from '@deepseek-ai/dsh-subprocess'
 
 /** Source consumers do not need operator credentials, git configuration or inherited DSH identity. */
@@ -149,8 +150,11 @@ export function applyEnvironment(variables: Record<string, string | undefined>, 
 }
 
 /** Spawns a command through the DSH subprocess runtime, which strips credential-shaped environment variables. */
-export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string> {
-  const spawn = () => subprocess.spawn({ argv, cwd, graceMs: 2000, signal, ...env ? { env } : {}, stdio: { stdin: 'ignore', stdout: { maxBytes: 1 << 20 }, stderr: { maxBytes: 1 << 16 } } })
+export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, env?: NodeJS.ProcessEnv, sandbox?: Sandbox): Promise<string> {
+  const spawn = () => {
+    const spec = { argv, cwd, graceMs: 2000, signal, ...env ? { env } : {}, stdio: { stdin: 'ignore' as const, stdout: { maxBytes: 1 << 20 }, stderr: { maxBytes: 1 << 16 } } }
+    return subprocess.spawn(sandbox ? sandbox(spec) : spec)
+  }
   // An effect can inherit another Session's async context; explicit control-plane environments establish their own scope.
   const handle = env ? withExecutionEnvironment(env, spawn) : spawn()
   const { exitCode } = await handle.done

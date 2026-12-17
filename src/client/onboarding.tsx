@@ -1,25 +1,31 @@
-/** Repository onboarding uses the same versioned settings and drafts as the full settings pages. */
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+/** Guided Provisioning flow: managed credentials, live Check/Discover, WeCom permit_join pairing, zero-path managed mirror, Readiness Checklist, and Policy Simulator. */
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import type { CredentialKind } from '../infra/credentials.ts'
 import { worktreeCommand, type WorkspaceCheck } from '../workspace.ts'
-import { usePoll, type SourceView, type Settings } from './api.ts'
-import { Button, DisclosureRow, Dot, Icon, Input } from './controls.tsx'
+import { usePoll, type Settings, type SourceView } from './api.ts'
+import { Button, DisclosureRow, Icon, Input } from './controls.tsx'
 import { saveBarText, type DraftState } from './draft.tsx'
-import { useAction, usePanel, usePanelData } from './provider.tsx'
+import { CheckDiscoverBar, CredentialPicker, ReadinessCard, WecomLivePairing } from './provisioning.tsx'
+import { useAction, usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
 import { Field, Fields, SourceField, SwitchRow, useBlockDraft, useSettings } from './settings-kit.tsx'
-import { healthText, localized } from './text.ts'
+import { PolicySimulator } from './simulator.tsx'
+import { localized } from './text.ts'
 import { Hint, LoadState, SetupMessage, When } from './widgets.tsx'
 
 const STEPS = ['repository', 'chat', 'workspace', 'check'] as const
+
 function DraftError({ state }: { state: DraftState<unknown, unknown> }) {
   const { t } = usePanel()
   const { error } = saveBarText(t, state)
   return error ? <p className="dt-error" role="alert">{error}</p> : null
 }
+
 function Next({ disabled }: { disabled: boolean }) {
   const { t } = usePanel()
   return <div className="dt-actions"><Button type="submit" variant="primary" disabled={disabled}>{t('onboardingNext')}</Button></div>
 }
+
 function ConfigFields({ source, value, onChange, keys }: {
   source: SourceView; value: Record<string, unknown>; onChange: (value: Record<string, unknown>) => void; keys: string[]
 }) {
@@ -27,30 +33,79 @@ function ConfigFields({ source, value, onChange, keys }: {
     value={value[field.key]} saved={source.value.config[field.key]} labels={source.labels} fact={undefined}
     onChange={next => onChange({ ...value, [field.key]: next })} />)}</>
 }
+
 function RepositoryStep({ next }: { next: () => void }) {
-  const { t } = usePanel()
-  const { settings } = useSettings()
+  const { t, call } = usePanel()
+  const { settings, reload } = useSettings()
   const source = settings.sources.find(source => source.id === 'github')!
   const draft = useBlockDraft('source:github', source.value, source.revision)
   const policy = useBlockDraft('policy', settings.blocks.policy.value, settings.blocks.policy.revision)
+  const [advanced, setAdvanced] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
   const part: Settings['policy']['sources'][string] = policy.value.sources.github ?? { allowed: [], admission: {} }
   const config = draft.value.config
+  const provider = (config.provider === 'gitea' || config.provider === 'gitlab' ? config.provider : 'github') as CredentialKind
+  const hasAuth = Boolean(String(config.credentialId ?? '').trim() || String(config.cli ?? '').trim())
+
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (await policy.submit() && await draft.submit()) next()
+    setError('')
+    setBusy(true)
+    try {
+      const res = await call('PUT settings/batch', {
+        body: {
+          items: [
+            { block: 'source:github', value: { ...draft.value, enabled: true }, revision: source.revision },
+            { block: 'policy', value: policy.value, revision: settings.blocks.policy.revision },
+          ],
+        },
+      })
+      await reload()
+      if (res.reloaded === false && res.reload_error) { setError(res.reload_error); return }
+      next()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
   }
+
   return <form className="dt-form" onSubmit={event => { void submit(event) }}>
-    <Fields disabled={draft.busy || policy.busy}>
+    <Fields disabled={busy || draft.busy || policy.busy}>
       {source.problem && <p className="dt-error"><SetupMessage problem={source.problem} /></p>}
-      <ConfigFields source={source} value={config} onChange={config => draft.edit({ ...draft.value, enabled: true, config })}
-        keys={['provider', ...config.provider === 'github' ? [] : ['baseUrl'], 'repository', 'cli']} />
+      <ConfigFields source={source} value={config} onChange={nextConfig => draft.edit({ ...draft.value, enabled: true, config: nextConfig })}
+        keys={['provider', ...provider === 'github' ? [] : ['baseUrl']]} />
+      <CredentialPicker
+        kind={provider}
+        value={String(config.credentialId ?? '')}
+        onChange={(credentialId, meta) => draft.edit({
+          ...draft.value,
+          enabled: true,
+          config: { ...config, credentialId, ...(provider !== 'github' ? { baseUrl: meta?.baseUrl ?? '' } : {}) },
+        })}
+      />
+      <ConfigFields source={source} value={config} onChange={nextConfig => draft.edit({ ...draft.value, enabled: true, config: nextConfig })}
+        keys={['repository']} />
+      <CheckDiscoverBar
+        sourceId="github"
+        config={config}
+        onPick={item => draft.edit({ ...draft.value, enabled: true, config: { ...config, repository: item.id } })}
+      />
       {source.policy?.fields.filter(field => field.key === 'allowed').map(field => <SourceField key={field.key} field={field}
         value={part.allowed} saved={settings.blocks.policy.value.sources.github?.allowed} labels={source.labels} fact={undefined}
         onChange={allowed => policy.edit({ ...policy.value, sources: { ...policy.value.sources, github: { ...part, allowed: allowed as typeof part.allowed } } })} />)}
+      <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advanced} onToggle={() => setAdvanced(!advanced)}>
+        <div className="dt-disclosure-body dt-form">
+          <ConfigFields source={source} value={config} onChange={nextConfig => draft.edit({ ...draft.value, enabled: true, config: nextConfig })}
+            keys={['cli']} />
+        </div>
+      </DisclosureRow>
     </Fields>
+    {error && <p className="dt-error" role="alert">{error}</p>}
     <DraftError state={draft.state} /><DraftError state={policy.state} />
-    {(draft.dirty || policy.dirty) && <Button disabled={draft.busy || policy.busy} onClick={() => { draft.discard(); policy.discard() }}>{t('discard')}</Button>}
-    <Next disabled={draft.busy || policy.busy || !String(config.repository ?? '').trim() || !String(config.cli ?? '').trim() || !part.allowed.length} />
+    {(draft.dirty || policy.dirty) && <Button disabled={busy} onClick={() => { draft.discard(); policy.discard() }}>{t('discard')}</Button>}
+    <Next disabled={busy || !String(config.repository ?? '').trim() || !hasAuth || !part.allowed.length} />
   </form>
 }
 
@@ -85,44 +140,84 @@ export function WecomMessages({ config, allowed, onBind, onAllow }: {
     })}</ul>
   </section>
 }
+
 function ChatStep({ source, next }: { source: SourceView; next: () => void }) {
-  const { t } = usePanel()
-  const { settings } = useSettings()
+  const { t, call } = usePanel()
+  const { settings, reload } = useSettings()
   const draft = useBlockDraft('source:wecom', source.value, source.revision)
   const policy = useBlockDraft('policy', settings.blocks.policy.value, settings.blocks.policy.revision)
   const [manual, setManual] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
   const config = draft.value.config
   const part: Settings['policy']['sources'][string] = policy.value.sources.wecom ?? { allowed: [], admission: {} }
-  const edit = (config: Record<string, unknown>) => draft.edit({ ...draft.value, config })
-  const allow = (id: string) => policy.edit({ ...policy.value, sources: { ...policy.value.sources,
-    wecom: { ...part, allowed: [...part.allowed, { id }] } } })
+  const edit = (nextConfig: Record<string, unknown>) => draft.edit({ ...draft.value, config: nextConfig })
+  const allow = (id: string) => {
+    if (part.allowed.some(p => p.id === id)) return
+    policy.edit({ ...policy.value, sources: { ...policy.value.sources, wecom: { ...part, allowed: [...part.allowed, { id }] } } })
+  }
+  const hasAuth = Boolean(String(config.credentialId ?? '').trim() || String(config.secretFile ?? '').trim())
+
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (await policy.submit() && await draft.submit()) next()
+    setError('')
+    setBusy(true)
+    try {
+      const res = await call('PUT settings/batch', {
+        body: {
+          items: [
+            { block: 'source:wecom', value: draft.value, revision: source.revision },
+            { block: 'policy', value: policy.value, revision: settings.blocks.policy.revision },
+          ],
+        },
+      })
+      await reload()
+      if (res.reloaded === false && res.reload_error) { setError(res.reload_error); return }
+      next()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
   }
+
   return <form className="dt-form" onSubmit={event => { void submit(event) }}>
     <Hint>{t('onboardingChatOptional')}</Hint>
-    <Fields disabled={draft.busy || policy.busy}>
+    <Fields disabled={busy || draft.busy || policy.busy}>
       {source.problem && <p className="dt-error"><SetupMessage problem={source.problem} /></p>}
       <SwitchRow label={t('sourceEnable', { name: localized(t, source.title) })} checked={draft.value.enabled}
         onChange={enabled => draft.edit({ ...draft.value, enabled })} />
-      <ConfigFields source={source} value={config} onChange={edit} keys={['secretFile']} />
-      <div className="dt-actions"><Button disabled={draft.busy || !draft.dirty || draft.value.enabled && !config.secretFile} onClick={() => { void draft.submit() }}>{t('onboardingConnect')}</Button></div>
-      <WecomMessages config={config} allowed={part.allowed} onAllow={allow}
-        onBind={chatId => edit({ ...config, chats: [...(config.chats ?? []) as object[], { chatId }] })} />
+      <CredentialPicker
+        kind="wecom"
+        value={String(config.credentialId ?? '')}
+        onChange={(credentialId, meta) => edit({ ...config, credentialId, wsUrl: meta?.wsUrl ?? '' })}
+      />
+      <CheckDiscoverBar sourceId="wecom" config={config} showDiscover={false} />
+      <WecomLivePairing
+        config={config}
+        allowed={part.allowed}
+        onAllow={allow}
+        onBind={chatId => {
+          const chats = (config.chats ?? []) as { chatId: string }[]
+          if (!chats.some(c => c.chatId === chatId)) edit({ ...config, chats: [...chats, { chatId }] })
+        }}
+      />
       <DisclosureRow icon={<Icon name="settings" />} title={t('onboardingManual')} open={manual} onToggle={() => setManual(!manual)}>
         <div className="dt-disclosure-body dt-form">
-          <ConfigFields source={source} value={config} onChange={edit} keys={['chats', 'otherChats', 'directMessages', 'wsUrl']} />
+          <ConfigFields source={source} value={config} onChange={edit} keys={['secretFile', 'chats', 'otherChats', 'directMessages', 'wsUrl']} />
           {source.policy?.fields.map(field => <SourceField key={field.key} field={field} value={part[field.key]}
             saved={settings.blocks.policy.value.sources.wecom?.[field.key]} labels={source.labels} fact={undefined}
             onChange={value => policy.edit({ ...policy.value, sources: { ...policy.value.sources, wecom: { ...part, [field.key]: value } } })} />)}
         </div>
       </DisclosureRow>
     </Fields>
+    {error && <p className="dt-error" role="alert">{error}</p>}
     <DraftError state={draft.state} /><DraftError state={policy.state} />
-    {(draft.dirty || policy.dirty) && <Button disabled={draft.busy || policy.busy} onClick={() => { draft.discard(); policy.discard() }}>{t('discard')}</Button>}
-    <div className="dt-actions"><Button disabled={draft.busy || policy.busy || draft.dirty || policy.dirty} onClick={next}>{t('onboardingSkip')}</Button>
-      <Button type="submit" variant="primary" disabled={draft.busy || policy.busy || draft.value.enabled && !config.secretFile}>{t('onboardingNext')}</Button></div>
+    {(draft.dirty || policy.dirty) && <Button disabled={busy} onClick={() => { draft.discard(); policy.discard() }}>{t('discard')}</Button>}
+    <div className="dt-actions">
+      <Button disabled={busy || draft.dirty || policy.dirty} onClick={next}>{t('onboardingSkip')}</Button>
+      <Button type="submit" variant="primary" disabled={busy || (draft.value.enabled && !hasAuth)}>{t('onboardingNext')}</Button>
+    </div>
   </form>
 }
 
@@ -134,6 +229,7 @@ export function recipePath(command: string): string {
   const remote = match[2]!.replaceAll("'\\''", "'")
   return worktreeCommand(path, remote) === command ? path : ''
 }
+
 export function WorkspaceBuilder({ command, onChange }: { command: string; onChange: (command: string) => void }) {
   const { t, call } = usePanel()
   const { settings } = useSettings()
@@ -158,54 +254,50 @@ export function WorkspaceBuilder({ command, onChange }: { command: string; onCha
     </DisclosureRow>
   </div>
 }
+
 function WorkspaceStep({ next }: { next: () => void }) {
+  const { t } = usePanel()
   const { settings } = useSettings()
   const block = settings.blocks.executor
   const draft = useBlockDraft('executor', block.value, block.revision)
-  return <form className="dt-form" onSubmit={event => { event.preventDefault(); void draft.submit().then(saved => { if (saved) next() }) }}>
-    <Fields disabled={draft.busy}><WorkspaceBuilder command={draft.value.prepare} onChange={prepare => draft.edit({ ...draft.value, prepare })} /></Fields>
-    <DraftError state={draft.state} /><Next disabled={draft.busy || !draft.value.prepare.trim()} />
+  const [customOpen, setCustomOpen] = useState(Boolean(block.value.prepare.trim()))
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!draft.dirty) { next(); return }
+    if (await draft.submit()) next()
+  }
+
+  return <form className="dt-form" onSubmit={event => { void submit(event) }}>
+    <Hint>{t('workspaceManagedDefault')}</Hint>
+    <Fields disabled={draft.busy}>
+      <DisclosureRow icon={<Icon name="settings" />} title={t('workspaceAdvancedLocal')} open={customOpen} onToggle={() => setCustomOpen(!customOpen)}>
+        <div className="dt-disclosure-body">
+          <WorkspaceBuilder command={draft.value.prepare} onChange={prepare => draft.edit({ ...draft.value, prepare })} />
+        </div>
+      </DisclosureRow>
+    </Fields>
+    <DraftError state={draft.state} />
+    <Next disabled={draft.busy} />
   </form>
 }
-function CheckRow({ label, passed, detail, fix }: { label: string; passed: boolean; detail?: ReactNode; fix: () => void }) {
-  const { t } = usePanel()
-  return <li className="dt-row"><Dot state={passed ? 'done' : 'warning'} /><div className="dt-row-main">
-    <span className="dt-row-title">{label}</span><span className="dt-row-meta">{detail ?? t(passed ? 'onboardingPassed' : 'onboardingPending')}</span>
-  </div><Button size="sm" onClick={fix}>{t('repositoryConfigure')}</Button></li>
-}
+
 function Checks({ go }: { go: (step: number) => void }) {
-  const { t, call, navigate } = usePanel()
-  const { state } = usePanelData()
-  const { settings } = useSettings()
-  const wecom = settings.sources.find(source => source.id === 'wecom')
-  const chat = !!wecom?.value.enabled && !!wecom.value.config.secretFile
-  const { data: statuses } = usePoll(() => call('GET sources'), [call])
-  const { data: messages } = usePoll(() => chat ? call('GET sources/:id/discovery', { id: 'wecom' }) : Promise.resolve([]), [call, chat])
-  const path = recipePath(settings.blocks.executor.value.prepare)
-  const signature = JSON.stringify([settings.blocks.executor, settings.sources.find(source => source.id === 'github')?.value])
-  const [checked, setChecked] = useState<{ signature: string; result: WorkspaceCheck }>()
-  const workspace = checked?.signature === signature ? checked.result : undefined
-  const check = useAction(async () => setChecked({ signature, result: await call('POST setup/workspace/check', { body: { path } }) }))
-  const health = statuses?.find(source => source.id === 'wecom')
-  const allowed = settings.blocks.policy.value.sources.wecom?.allowed ?? []
-  const chats = (wecom?.value.config.chats ?? []) as { chatId: string }[]
-  const received = messages?.some(message => allowed.some(person => person.id === message.userId) && (message.chatId
-    ? chats.some(chat => chat.chatId === message.chatId) || wecom?.value.config.otherChats === 'mentions'
-    : wecom?.value.config.directMessages === true))
-  return <div className="dt-form"><Hint>{t('onboardingCheckHint')}</Hint><ul className="dt-list">
-    <CheckRow label={t('onboardingAccountCheck')} passed={!!state?.setup.accounts && !state.setup.problem} fix={() => go(0)}
-      detail={state?.setup.problem ? <SetupMessage problem={state.setup.problem} /> : undefined} />
-    {chat ? <>
-      <CheckRow label={t('onboardingBotCheck')} passed={health?.state === 'ready'} fix={() => go(1)}
-        detail={health?.health.find(part => part.state === 'error') ? healthText(t, health.health.find(part => part.state === 'error')!) : undefined} />
-      <CheckRow label={t('onboardingMessageCheck')} passed={!!received} fix={() => go(1)} />
-    </> : <CheckRow label={t('onboardingBotCheck')} passed={false} detail={t('onboardingNoChat')} fix={() => go(1)} />}
-    <CheckRow label={t('onboardingWorkspaceCheck')} passed={!!workspace?.ok} fix={() => go(2)}
-      detail={workspace ? t(`workspaceCheck.${workspace.code}`) : path ? undefined : t('onboardingCustomCheck')} />
-  </ul>{path && <Button disabled={check.busy} onClick={() => { void check.run() }}>{t('onboardingCheckWorkspace')}</Button>}
-    <div className="dt-actions"><Button variant="primary" onClick={() => navigate({ page: 'overview' })}>{t('onboardingDone')}</Button></div>
+  const { t, navigate } = usePanel()
+  return <div className="dt-form">
+    <ReadinessCard onJump={id => {
+      if (id === 'repository' || id === 'senders') go(0)
+      else if (id === 'channel') go(1)
+      else if (id === 'workspace') go(2)
+      else navigate(settingsRoute('eval'))
+    }} />
+    <PolicySimulator />
+    <div className="dt-actions">
+      <Button variant="primary" onClick={() => navigate({ page: 'overview' })}>{t('onboardingDone')}</Button>
+    </div>
   </div>
 }
+
 export function Onboarding() {
   const { t, repositoryId, navigate } = usePanel()
   const { settings } = useSettings()
@@ -213,7 +305,8 @@ export function Onboarding() {
   const [step, setStep] = useState(() => {
     try { const stored = sessionStorage.getItem(key); if (stored !== null && /^[0-3]$/.test(stored)) return Number(stored) } catch { /* Optional progress. */ }
     const config = settings.sources.find(source => source.id === 'github')?.value.config
-    return !config?.repository || !config.cli ? 0 : !settings.sources.find(source => source.id === 'wecom')?.value.config.secretFile ? 1 : !settings.blocks.executor.value.prepare ? 2 : 3
+    const hasRepoAuth = Boolean(config?.credentialId || config?.cli)
+    return !config?.repository || !hasRepoAuth ? 0 : 3
   })
   const content = useRef<HTMLElement>(null)
   useEffect(() => { content.current?.focus({ preventScroll: true }) }, [step])

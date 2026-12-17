@@ -21,8 +21,10 @@ export type DiscordMessage = z.infer<typeof DiscordMessage>
 /** Identifies an insecure token file without including its content in diagnostics. */
 class TokenPermissionsError extends Error {}
 
-/** Only the bot identity, the channel/message endpoints this Source reads, and the bot's own reactions are exposed. */
-const CHANNEL_PATH = /^users\/@me$|^channels\/[0-9]{1,20}(?:\/messages(?:\/[0-9]{1,20})?)?(?:\?(?:limit|before|after)=[0-9]+(?:&(?:limit|before|after)=[0-9]+)*)?$/
+export const DiscordGuild = z.object({ id: Snowflake, name: z.string() })
+
+/** Only the bot identity, guild/channel discovery, channel/message endpoints this Source reads, and the bot's own reactions are exposed. */
+const CHANNEL_PATH = /^users\/@me(?:\/guilds(?:\?limit=[0-9]+)?)?$|^guilds\/[0-9]{1,20}\/channels$|^channels\/[0-9]{1,20}(?:\/messages(?:\/[0-9]{1,20})?)?(?:\?(?:limit|before|after)=[0-9]+(?:&(?:limit|before|after)=[0-9]+)*)?$/
 const REACTION_PATH = /^channels\/[0-9]{1,20}\/messages\/[0-9]{1,20}\/reactions\/(?!\.\.?\/)[A-Za-z0-9%._~!*'()-]+\/@me$/
 
 /** One shared queue across command clones; conservatively pauses all routes when any bucket is exhausted. */

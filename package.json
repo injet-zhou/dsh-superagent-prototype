@@ -29,6 +29,7 @@
     "prompts",
     "skills",
     "scripts/dsh-gitea",
+    "scripts/dsh-worker",
     "scripts/dsh-gitlab"
   ],
   "dsh": {

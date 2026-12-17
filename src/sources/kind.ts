@@ -83,6 +83,33 @@ export interface TriggerContext {
   image(agent: Agent, commands: Commands, message: { id: string; text: string }, key: string, stateDir: string,
     signal: AbortSignal): Promise<unknown>
 }
+/** Result of a pre-save live connectivity and permission check for a Source. */
+export interface SourceCheckResult {
+  ok: boolean
+  identity?: string
+  summary: string
+  checks: { id: string; ok: boolean; label: string; detail?: string }[]
+}
+
+/** One repository, channel, or chat discovered from a Source's upstream API. */
+export interface DiscoveredResource {
+  id: string
+  name: string
+  group?: string
+  kind: 'repository' | 'channel' | 'chat'
+  pushable?: boolean
+  conflictRepoId?: string
+  conflictReason?: string
+}
+
+/** Result of a pre-save resource discovery call for a Source. */
+export interface SourceDiscoverResult {
+  ok: boolean
+  items: DiscoveredResource[]
+  pairingSupported?: boolean
+  detail?: string
+}
+
 /** Pluggable source kind descriptor registered with SourceRegistry. */
 export interface SourceKind<C extends Record<string, unknown> = Record<string, unknown>> {
   /** Stable ID; a default instance with the same ID exists when none is stored. */
@@ -112,6 +139,10 @@ export interface SourceKind<C extends Record<string, unknown> = Record<string, u
   refreshLabels?(host: SourceHost, signal?: AbortSignal): Promise<Record<string, string>>
   /** Variables the kind registers with the execution environment and how their values are computed. */
   environment?: { variables: readonly VariableSpec[]; values(input: EnvironmentInput<C>): Record<string, string> }
+  /** Optional pre-save live check hook; falls back to built-in source probes when omitted. */
+  check?(config: C, signal: AbortSignal): Promise<SourceCheckResult>
+  /** Optional pre-save resource discovery hook; falls back to built-in source probes when omitted. */
+  discover?(config: C, signal: AbortSignal): Promise<SourceDiscoverResult>
 }
 
 export interface SourceInstance<C extends Record<string, unknown> = Record<string, unknown>> { id: string; kind: string; enabled: boolean; config: C }

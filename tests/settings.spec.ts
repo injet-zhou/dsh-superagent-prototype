@@ -29,7 +29,7 @@ it('allows disabling a broken optional bot without probing it and reloads its ex
   const { settings, store } = h.runtime
   const feishu = settings.block('source:feishu')
   expect(await settings.save('source:feishu', { enabled: false, config: { cli: '/missing/feishu' } }, feishu.revision, 'panel'))
-    .toMatchObject({ saved: true, restarting: true })
+    .toMatchObject({ saved: true, restarting: false, reloaded: true })
   expect(store.settings().sources.feishu?.enabled).toBe(false)
   const setup = new Setup({ context: h.ctx, machine: h.runtime.machine, lifetime: new AbortController().signal, restart: () => {} })
   await expect(setup.checkAccounts('source:discord', SettingsSchema.parse({ sources: {

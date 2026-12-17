@@ -1,5 +1,5 @@
 /** Eval status view (Decision log) and Eval settings group (Policy rules, per-Source admission, and assessor settings). */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ADMISSION_DEFAULTS, ADMISSION_OPTIONS, type Admission, type AdmissionCell } from '../admission.ts'
 import type { AdmissionRowView } from '../sources/kind.ts'
 import { LIMITS } from '../limits.ts'
@@ -9,6 +9,7 @@ import { SaveBar } from './draft.tsx'
 import { useAction, usePanel } from './provider.tsx'
 import { DecisionLine } from './rows.tsx'
 import { ConfigHistory, Field, Fields, ModelField, SourceField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
+import { PolicySimulator } from './simulator.tsx'
 import { localized, valueLabel, when } from './text.ts'
 import { Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 
@@ -72,6 +73,7 @@ function SourcePart({ source, part, saved, dirty, onChange, reload }: {
   source: SourceView; part: Part; saved: Part; dirty: boolean; onChange: (next: Part) => void; reload: () => Promise<void>
 }) {
   const { t, call, notify } = usePanel()
+  const [matrixOpen, setMatrixOpen] = useState(false)
   const policy = source.policy!
   const sync = policy.sync
   const run = useAction(() => call('POST policy-sync/:id', { id: source.id }), { reload })
@@ -87,9 +89,13 @@ function SourcePart({ source, part, saved, dirty, onChange, reload }: {
       {sync.health?.state === 'ready' && sync.health.at && <LabelValue label={t('syncDone')} value={when(sync.health.at, t('lang'))} />}
       {sync.health?.state === 'error' && <span className="dt-error dt-clamp">{sync.health.detail}</span>}
     </div>}
-    {policy.rows ? <AdmissionTable rows={policy.rows} labels={source.labels} table={(part.admission ?? {}) as AdmissionTable}
-      explicit={localized(t, policy.explicit)}
-      onChange={admission => onChange({ ...part, admission })} />
+    {policy.rows ? <DisclosureRow icon={<Icon name="settings" />} title={t('admissionMatrixToggle')} open={matrixOpen} onToggle={() => setMatrixOpen(!matrixOpen)}>
+      <div className="dt-disclosure-body">
+        <AdmissionTable rows={policy.rows} labels={source.labels} table={(part.admission ?? {}) as AdmissionTable}
+          explicit={localized(t, policy.explicit)}
+          onChange={admission => onChange({ ...part, admission })} />
+      </div>
+    </DisclosureRow>
       : <div className="dt-field"><span className="dt-field-head">{t('explicitRequest')}</span><span>{localized(t,
         policy.explicit)}</span></div>}
   </div>
@@ -133,11 +139,12 @@ function AdmissionTable({ rows, labels, table, explicit, onChange }: {
   </Section>
 }
 
-function PolicyBlock() {
+function PolicyBlock({ onDraft }: { onDraft?: (value: Settings['policy'] | undefined) => void }) {
   const { t } = usePanel()
   const { settings: { blocks, sources, policyVersion }, reload } = useSettings()
   const draft = useBlockDraft('policy', blocks.policy.value, blocks.policy.revision)
   const policy = draft.value
+  useEffect(() => { onDraft?.(draft.dirty ? policy : undefined) }, [draft.dirty, policy, onDraft])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const parts = sources.filter(source => source.installed && source.policy)
   const [tab, setTab] = useState<string>()
@@ -189,12 +196,15 @@ function PolicyBlock() {
   </form>
 }
 
-function EvalBlock() {
+function EvalBlock({ onDraft }: { onDraft?: (value: Settings['eval'] | undefined) => void }) {
   const { t } = usePanel()
   const block = useSettings().settings.blocks.eval
   const saved = { ...block.value, timeoutSeconds: String(block.value.timeoutSeconds) }
   const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds) }))
   const value = draft.value
+  useEffect(() => {
+    onDraft?.(draft.dirty ? { ...value, timeoutSeconds: numberOf(value.timeoutSeconds) ?? block.value.timeoutSeconds } : undefined)
+  }, [draft.dirty, value, block.value.timeoutSeconds, onDraft])
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
@@ -217,9 +227,15 @@ function EvalBlock() {
 }
 
 export function EvalSettings({ version }: { version?: string | undefined }) {
+  const [policyDraft, setPolicyDraft] = useState<Settings['policy'] | undefined>(undefined)
+  const [evalDraft, setEvalDraft] = useState<Settings['eval'] | undefined>(undefined)
+  const simulatorDraft = policyDraft || evalDraft
+    ? { ...(policyDraft ? { policy: policyDraft } : {}), ...(evalDraft ? { eval: evalDraft } : {}) }
+    : undefined
   return <div className="dt-form">
-    <PolicyBlock />
-    <EvalBlock />
+    <PolicyBlock onDraft={setPolicyDraft} />
+    <EvalBlock onDraft={setEvalDraft} />
+    <div className="dt-form dt-block"><PolicySimulator draft={simulatorDraft} /></div>
     <ConfigHistory blocks={['policy', 'eval']} versions {...version ? { focus: version } : {}} />
   </div>
 }

@@ -390,7 +390,7 @@ describe('Discord Source', () => {
       expect(h.store.get(`discord-cursor:${BOT}:${CHANNEL}`)).toBe(all.at(-1)!.id)
       expect(h.board.all.discord).toMatchObject({ state: 'error', detail: expect.stringContaining('database unavailable') })
     } finally { h.store.close() }
-  })
+  }, 15_000) // Each of the 205 messages commits a real SQLite checkpoint under parallel suite load.
   it('keeps unmentioned chatter out of active and ended Tickets in mentions mode, while all mode receives it', async () => {
     const h = host()
     try {

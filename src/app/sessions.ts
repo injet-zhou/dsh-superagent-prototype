@@ -9,6 +9,7 @@ import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import { withExecutionEnvironment } from '../infra/scoped-environment.ts'
+import type { Sandbox } from '../infra/worker-sandbox.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -41,6 +42,8 @@ export interface SessionsHost {
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
   executionEnvironment?(ticket?: Ticket): NodeJS.ProcessEnv
+  workerSandbox?(): Promise<Sandbox | undefined>
+  isolationRequired?(): boolean
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
 }
@@ -253,8 +256,8 @@ export class Sessions {
       for (const tool of review.tools) register(tool.name, tool.description, tool.schema, tool.execute)
       const allow = ['read', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill']
         .filter(name => agent.ctx.tools.get(name, scopeParentOf(agent)))
-      binding.disposers.push(agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() =>
-        review.active() ? undefined : 'This independent review ended or its PR revision is obsolete'))
+      binding.disposers.push(agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution =>
+        review.active() ? this.fileGuard(execution.name) : 'This independent review ended or its PR revision is obsolete'))
       return
     }
     const master = agent.id === host.masterId
@@ -291,7 +294,7 @@ export class Sessions {
     if (ticket) this.replaceMemoryTools(agent, binding, tools)
     if (master) {
       binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+        agent.ctx.tools.guard(execution => this.fileGuard(execution.name) ?? noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
@@ -320,10 +323,10 @@ export class Sessions {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
-      return this.host.authorized?.(current) === false ? 'Application authorization was withdrawn' : undefined
+      return this.host.authorized?.(current) === false ? 'Application authorization was withdrawn' : this.fileGuard(execution?.name)
     })]
   }
   /**
@@ -343,10 +346,20 @@ export class Sessions {
     this.bindings.set(agent, binding)
     this.scopeEnvironment(agent, binding, this.host.store.tickets.get(ticketId))
   }
+  private fileGuard(name: string): string | undefined {
+    // Native filesystem tools run in the host process and would bypass the shell's mount namespace.
+    if (!this.host.isolationRequired?.()) return
+    if (!this.host.executionEnvironment && (name === 'bash' || name === 'pwsh')) return 'Worker isolation is unavailable'
+    if (['read', 'read_image', 'write', 'edit', 'glob', 'grep'].includes(name)) {
+      return 'Use the isolated Bash tool for workspace files.'
+    }
+  }
   private scopeEnvironment(agent: Agent, binding: SessionBinding, ticket?: Ticket): void {
     if (!this.host.executionEnvironment) return
-    binding.disposers.push(agent.ctx.on('tools/execute', (_execution, next) =>
-      withExecutionEnvironment(this.host.executionEnvironment!(ticket && this.host.store.tickets.get(ticket.id)), next)))
+    binding.disposers.push(agent.ctx.on('tools/execute', async (execution, next) => {
+      const sandbox = execution.name === 'bash' || execution.name === 'pwsh' ? await this.host.workerSandbox?.() : undefined
+      return withExecutionEnvironment(this.host.executionEnvironment!(ticket && this.host.store.tickets.get(ticket.id)), next, sandbox)
+    }))
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

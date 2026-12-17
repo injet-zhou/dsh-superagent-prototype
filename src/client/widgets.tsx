@@ -153,11 +153,19 @@ export function PageHead({ title, children }: { title: ReactNode; children?: Rea
     <div className="dt-page-title"><h2>{title}</h2>{children && <span className="dt-actions">{children}</span>}</div>
   </div>
 }
-/** Trigger a host setup re-check and restart, prompting for confirmation when running Assignments would be interrupted. */
+/** Trigger a host setup re-check (hot-reload or restart when startup failed). */
 export function CheckSetupButton() {
   const { t, call, notify, restart } = usePanel()
   const { running } = usePanelData()
-  const check = async () => { await call('POST setup/check'); notify(t('setupChecking')); restart() }
+  const check = async () => {
+    const res = await call('POST setup/check')
+    if (res.restarting) {
+      notify(t('setupChecking'))
+      restart()
+    } else {
+      notify(t('setupReloading'))
+    }
+  }
   const action = useAction(check)
   if (running > 0) {
     const message = t('setupCheckInterrupts', { count: running })

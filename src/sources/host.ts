@@ -34,27 +34,55 @@ export interface SourceHost {
   repositoryHosts?(): readonly SourceHost[]
   /** Subscribe to current and subsequently mounted repositories. Disposing unregisters every mounted adapter. */
   watchRepositories?(mount: RepositoryMount): SourceDisposer
+  /** Subscribes to per-repository hot-reload notifications for specific source kinds (or all kinds when omitted). */
+  onReload?(listener: (kinds?: readonly string[]) => void): () => void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }
 export type SourceDisposer = () => void | Promise<void>
 export type RepositoryMount = (host: SourceHost) => SourceDisposer
 export const repositoryHosts = (host: SourceHost): readonly SourceHost[] => host.repositoryHosts?.() ?? [host]
-/** Mount a Source once per repository, including repositories created after the root service becomes active. */
+/** Mount a Source once per repository, including repositories created after the root service becomes active, with per-source hot-reload. */
 export function mountSource<C extends Record<string, unknown>>(ctx: Context & { orchestrator: SourceHost }, kind: SourceKind<C>,
   start: (source: SourceContext, signal: AbortSignal) => Promise<unknown>): void {
   ctx.effect(() => {
     const mount = (host: SourceHost) => {
       if (host.sourceKinds && !host.sourceKinds.includes(kind.kind)) return () => {}
       const unregister = host.sources.register(kind)
-      const source = sourceContext(host, kind), controller = new AbortController()
-      let abort!: () => void
-      const stopped = new Promise<void>(resolve => { abort = resolve })
-      controller.signal.addEventListener('abort', abort, { once: true })
-      const running = Promise.race([source.ready, stopped]).then(() => controller.signal.aborted ? undefined : start(source, controller.signal))
-        .catch(error => { if (!controller.signal.aborted && kind.health[0]) source.report(kind.health[0], { state: 'error', detail: String(error) }) })
-        .finally(() => controller.signal.removeEventListener('abort', abort))
-      return async () => { controller.abort(); try { await running } finally { unregister() } }
+      const source = sourceContext(host, kind)
+      let disposed = false
+      let controller = new AbortController()
+      let running: Promise<unknown> = Promise.resolve()
+      const launch = (waitReady: boolean): Promise<unknown> => {
+        const current = controller
+        let abort!: () => void
+        const stopped = new Promise<void>(resolve => { abort = resolve })
+        current.signal.addEventListener('abort', abort, { once: true })
+        const ready = waitReady ? Promise.race([source.ready, stopped]) : Promise.resolve()
+        return ready.then(() => current.signal.aborted ? undefined : start(source, current.signal))
+          .catch(error => { if (!current.signal.aborted && kind.health[0]) source.report(kind.health[0], { state: 'error', detail: String(error) }) })
+          .finally(() => current.signal.removeEventListener('abort', abort))
+      }
+      running = launch(true)
+      let reloading: Promise<void> = Promise.resolve()
+      const unreload = host.onReload?.(kinds => {
+        if (disposed || (kinds && !kinds.includes(kind.kind))) return
+        reloading = reloading.then(async () => {
+          if (disposed) return
+          const previous = controller
+          previous.abort()
+          await running.catch(() => {})
+          if (disposed) return
+          controller = new AbortController()
+          running = launch(false)
+        })
+      })
+      return async () => {
+        disposed = true
+        unreload?.()
+        controller.abort()
+        try { await reloading; await running } finally { unregister() }
+      }
     }
     if (ctx.orchestrator.watchRepositories) return ctx.orchestrator.watchRepositories(mount)
     const disposers = repositoryHosts(ctx.orchestrator).map(mount)
