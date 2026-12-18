@@ -1,6 +1,7 @@
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { newSession, sessionQuery } from './fixtures/session.ts'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import type { MemoryAnalysisInput } from '../src/app/memory/analyzer.ts'
 import { MemoryDreaming, publish } from '../src/app/memory/dreaming.ts'
@@ -66,12 +67,12 @@ it.each(['missing', 'changed', 'truncated'] as const)('carries actual resolver s
   f.store.tickets.save({ id: 'ticketA', title: 'A', decisionId: 'd', mandate: { scope: 'migration', strength: 'explicit', policyVersion: 'v',
     actor: { source: 'github', id: 'alice' }, basis: { via: 'listed' } }, assignments: [], origin: { triggerId: 't', triggerIds: ['t'] },
     channels: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', execution: { name: 'fixture', directory: f.directory, assignment: 'a' } })
-  const base = Session.create(SessionId('worker-ticketA')), session = Session.create(base.id, [], { ...base.header, cwd: f.directory })
+  const session = await newSession(SessionId('worker-ticketA'), f.directory)
   const source = session.append('user/message', { id: MessageId('source'), role: 'user', source: { kind: 'user' },
     content: [{ type: 'text', text: status === 'truncated' ? 'Incomplete source '.repeat(1000) : 'Original execution record' }] }, { surfaceOp: 'append' })
-  const changed = { ...source, data: { ...source.data, content: [{ type: 'text', text: 'Changed record' }] } }
-  context.reflect.provide('sessionController', { inspect: async () => ({ meta: session.header,
-    events: status === 'missing' ? [] : status === 'changed' ? [changed] : session.snapshotEvents() }) })
+  const changed = { ...source, data: { ...source.data, content: [{ type: 'text' as const, text: 'Changed record' }] } }
+  context.reflect.provide('sessionQuery', sessionQuery(async () => ({ header: session.header,
+    events: status === 'missing' ? [] : status === 'changed' ? [changed] : await session.readEvents() })))
   const note = f.memory.create(exampleNote, [{ ...exampleEvidence, eventRef: `seq:${source.seq}:${fingerprint(source)}` }], 'verified', 'verified')
   const propose = vi.fn(async (input: Readonly<MemoryAnalysisInput>) => [{ action: 'retract', id: note.id, expectedRevision: 1,
     evidenceIds: input.notes[0]!.evidence.map(item => item.id), ...audit }])

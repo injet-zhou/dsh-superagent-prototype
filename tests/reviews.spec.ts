@@ -1,6 +1,6 @@
+import { SessionId } from '@deepseek-ai/dsh-session'
 /** Independent review lifecycle, revision races, recovery, isolation and publication. */
 import { afterEach, beforeEach, expect, it, vi, type Mock } from 'vitest'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,6 +15,7 @@ import { ReviewResultSchema } from '../src/app/review-types.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { gitEnv } from './fixtures/git.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { eventsFor } from './fixtures/session.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 
 let h: Host
@@ -27,7 +28,7 @@ const runs = () => h.runtime.reviews.list()
 const latest = () => runs().find(run => run.id === h.runtime.store.get(KV.reviews.latest(9)))!
 const idle = (id: string) => {
   const agent = h.agents.get(id)!; agent.status = 'idle'
-  h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  eventsFor(h.ctx, agent.id).emit('agent/status', { status: 'idle' })
 }
 function repositoryApi() {
   vi.mocked(Commands.prototype.gh).mockImplementation(async args => {
@@ -87,7 +88,7 @@ it('automatically starts one fresh root reviewer with only original requirements
   expect(packets).toHaveLength(1)
   expect(packets[0]).toMatchObject({ base, head, requests: [{ text: '修复登录回归，保留现有接口。' }] })
   expect(JSON.stringify(packets)).not.toContain('claims everything is correct')
-  const agent = h.agents.get(review.sessionId!) as unknown as Agent
+  const agent = h.ctx.agents.get(SessionId(review.sessionId!))!
   const section = (agent.ctx.systemPrompt.section as Mock).mock.calls[0]![0]
   expect(section).toMatchObject({ complete: true, interpolate: false })
   expect(section.text()).toContain('independent code reviewer')
@@ -232,7 +233,7 @@ it('uses the shared worker slot without deadlocking when only one slot is config
   h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
   const { sessionId, review } = await startReview()
   expect(review.state).toBe('queued')
-  expect(h.controller.create.mock.calls.filter(([args]) => args.sessionId.startsWith('reviewer-'))).toHaveLength(0)
+  expect(h.controller.create.mock.calls.filter(([args]) => args.sessionId?.startsWith('reviewer-'))).toHaveLength(0)
   idle(sessionId)
   await waitUntil(() => h.runtime.executor.activeCount() === 0)
   await h.runtime.idle()
@@ -252,7 +253,7 @@ it('reports an unfinished review honestly and retains its slot while required ba
   await Promise.resolve()
   expect(latest().state).toBe('running')
   expect(h.runtime.reviews.activeIds()).toContain(review.sessionId)
-  h.jobs.end(job)
+  await h.jobs.end(job)
   await waitUntil(() => h.agents.get(review.sessionId!)!.status === 'running')
   idle(review.sessionId!)
   await waitUntil(() => latest().state === 'completed')
@@ -317,7 +318,7 @@ it('stops a reviewer and its background jobs as soon as the original Ticket ends
   const job = h.jobs.run(review.sessionId!, 'long check')
   h.runtime.engine.stopTicket(ticket.id, 'panel')
   await waitUntil(() => h.runtime.reviews.activeIds().length === 0)
-  expect(h.jobs.service.kill).toHaveBeenCalledWith(job, review.sessionId, expect.any(String))
+  expect(h.jobs.kill).toHaveBeenCalledWith(job, review.sessionId, expect.any(String))
   expect(latest().state).toBe('stale')
   expect(comments).toHaveLength(0)
 })
@@ -337,18 +338,18 @@ it('reclaims a completed checkout while retaining its result, Session record and
 it.each(['push', 'ticket end', 'model error', 'shutdown'] as const)('waits for checks to exit before reclaiming a checkout after %s', async reason => {
   const { ticket, review } = await startReview()
   const job = h.jobs.run(review.sessionId!, 'slow check')
-  h.jobs.service.kill.mockImplementation(() => 'requested')
+  h.jobs.kill.mockImplementation(() => 'requested')
   let stopped: Promise<void> | undefined
   try {
     if (reason === 'push') {
       pull = { ...pull, head: { ...pull.head, sha: nextHead } }
       await observePull(source(), pull)
     } else if (reason === 'ticket end') h.runtime.engine.stopTicket(ticket.id, 'panel')
-    else if (reason === 'model error') h.ctx.emit('agent/error', { agent: h.agents.get(review.sessionId!)!, error: new Error('Model unavailable') } as never)
+    else if (reason === 'model error') eventsFor(h.ctx, review.sessionId!).emit('agent/error', { turn: 1, step: 1, error: new Error('Model unavailable') })
     else stopped = h.runtime.stop()
-    await waitUntil(() => h.jobs.service.kill.mock.calls.some(([id]) => id === job))
+    await waitUntil(() => h.jobs.kill.mock.calls.some(([id]) => id === job))
     expect(existsSync(review.directory!)).toBe(true)
-  } finally { h.jobs.end(job, 'killed') }
+  } finally { await h.jobs.end(job, 'killed') }
   await stopped
   await waitUntil(() => !existsSync(review.directory!))
 })

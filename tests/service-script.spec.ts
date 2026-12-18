@@ -3,6 +3,7 @@ import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_pro
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync }
   from 'node:fs'
 import { createServer, type Server } from 'node:http'
+import { WebSocketServer } from 'ws'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -124,7 +125,7 @@ it.each([2, 3])('leaves a running service with exit %s alone during an unattende
   expect(existsSync(join(root, 'tmux.log'))).toBe(false)
 })
 
-it('prints the authenticated URL on start, status, and url, including for an already running instance', async () => {
+it('prints the authenticated URL only for an explicit url command', async () => {
   const url = await answering()
   const published = 'https://agent.example.test/?token=fixture-launch-token'
   writeFileSync(join(root, 'published-url'), published)
@@ -132,10 +133,78 @@ it('prints the authenticated URL on start, status, and url, including for an alr
   writeFileSync(join(root, 'pane'), `${pid}\n`)
   started(service(pid))
   const result = await run('start', '--url', url)
-  expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining(`URL: ${published}\n`) })
-  expect(JSON.parse((await run('status', '--url', url)).stdout).url).toBe(published)
+  expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining('URL: https://agent.example.test\n') })
+  expect(JSON.stringify(result)).not.toContain('fixture-launch-token')
+  expect(JSON.parse((await run('status', '--url', url)).stdout).url).toBe('https://agent.example.test')
   expect(await run('url')).toMatchObject({ code: 0, stdout: `${published}\n` })
-  expect(await run('start', '--url', url)).toMatchObject({ code: 0, stdout: expect.stringContaining(`URL: ${published}\n`) })
+  expect((await run('start', '--url', url)).stdout).not.toContain('fixture-launch-token')
+})
+
+function recordInstance(link: string) {
+  const pid = sleeper()
+  processes(service(pid))
+  const log = join(root, 'existing.log')
+  writeFileSync(log, `dsh web: ${link}\n`)
+  mkdirSync(control('superagent'), { recursive: true })
+  writeFileSync(join(control('superagent'), 'service.log'), JSON.stringify({ pid, path: log }))
+  return pid
+}
+
+it('uses a passive operator for one authenticated health read and closes its lifecycle socket', async () => {
+  const requests: string[] = []
+  let active = 0
+  server = createServer((request, response) => {
+    requests.push(request.url!)
+    if (request.url === '/connect?token=launch-secret&interactions=none') {
+      response.writeHead(302, { location: './api/remote.mux', 'set-cookie': 'dsh=api-secret; HttpOnly; SameSite=Strict' }).end()
+    } else if (request.url !== '/orchestrator/api/state' || request.headers['x-orchestrator-request'] !== '1') {
+      response.writeHead(404).end()
+    } else if (request.headers.cookie === 'dsh=api-secret' && active === 1) response.end(JSON.stringify(READY))
+    else response.writeHead(401).end()
+  })
+  const sockets = new WebSocketServer({ server, path: '/api/remote.mux' })
+  const closed = Promise.withResolvers<void>()
+  sockets.on('connection', (socket, request) => {
+    if (request.headers.cookie === 'dsh=api-secret') active++
+    socket.once('close', () => { active--; closed.resolve() })
+  })
+  await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  recordInstance(url + '/?token=launch-secret#fragment')
+  try {
+    const result = await run('status', '--url', url)
+    expect(result.code).toBe(0)
+    expect(JSON.parse(result.stdout)).toMatchObject({ url, health_url: url, health: { runtime: 'ready' } })
+    expect(JSON.stringify(result)).not.toMatch(/launch-secret|api-secret|fragment/)
+    expect(requests).toEqual(['/orchestrator/api/state', '/connect?token=launch-secret&interactions=none', '/orchestrator/api/state'])
+    await closed.promise
+    expect(active).toBe(0)
+  } finally { sockets.close() }
+})
+
+it.each(['missing', 'expired', 'forbidden', 'redirect', 'other-port'])('leaves a live service alone after denied authentication (%s)', async mode => {
+  const requests: string[] = []
+  server = createServer((request, response) => {
+    requests.push(request.url!)
+    if (mode === 'redirect' && request.url?.startsWith('/connect?')) {
+      response.writeHead(302, { location: '/wrong', 'set-cookie': 'dsh=api-secret' }).end()
+    } else response.writeHead(mode === 'forbidden' ? 403 : 401).end()
+  })
+  await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const login = mode === 'other-port' ? 'http://127.0.0.1:9' : url
+  const pid = recordInstance(login + (mode === 'missing' ? '/' : '/?token=invalid-secret'))
+  const result = await run('check', '--url', url)
+  expect(result).toMatchObject({ code: 2, stdout: '', stderr: expect.stringMatching(/authenticat/i) })
+  expect(JSON.stringify(result)).not.toContain('secret')
+  expect(requests).not.toContain('/wrong')
+  if (mode === 'other-port' || mode === 'missing' || mode === 'forbidden') expect(requests).toEqual(['/orchestrator/api/state'])
+  expect(existsSync(join(root, 'tmux.log'))).toBe(false)
+  expect(() => process.kill(pid, 0)).not.toThrow()
+  const checked = await run('status', '--url', url)
+  expect(checked.code).toBe(2)
+  expect(JSON.parse(checked.stdout).errors.authentication).toMatch(/authentication failed/)
+  expect(JSON.stringify(checked)).not.toContain('secret')
 })
 
 it.each(['start', 'restart', 'update'])('checks the actual port after %s without a URL override', async action => {
@@ -146,10 +215,12 @@ it.each(['start', 'restart', 'update'])('checks the actual port after %s without
   const pid = sleeper()
   writeFileSync(join(root, 'pane'), `${pid}\n`)
   started(service(pid))
-  expect(await run(action, '--timeout', '3')).toMatchObject({ code: 0, stdout: expect.stringContaining(`URL: ${published}\n`) })
+  const result = await run(action, '--timeout', '3')
+  expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining(`URL: ${url}\n`) })
+  expect(JSON.stringify(result)).not.toMatch(/actual-port|browser-fragment/)
   const checked = await run('status')
   expect(checked.code).toBe(0)
-  expect(JSON.parse(checked.stdout)).toMatchObject({ url: published, health_url: url, health: { runtime: 'ready' } })
+  expect(JSON.parse(checked.stdout)).toMatchObject({ url, health_url: url, health: { runtime: 'ready' } })
 }, 20_000)
 
 it('keeps component errors visible when checking an existing instance on its actual port', async () => {
@@ -216,7 +287,8 @@ it('updates from origin/main, stops before changing files, rebuilds, and prints 
 [ "$(cat release.txt)" = new ] || exit 92
 printf '%s\\n' "$*" >> '${root}/pnpm.log'`)
   const result = await run('update', '--url', url, '--stop-timeout', '5')
-  expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining(`URL: ${published}\n`) })
+  expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining(`URL: ${url}\n`) })
+  expect(JSON.stringify(result)).not.toContain('updated-instance')
   expect(git('rev-parse', 'HEAD')).toBe(revision)
   expect(git('branch', '--show-current')).toBe('main')
   expect(readFileSync(join(root, 'pnpm.log'), 'utf8')).toBe('install --frozen-lockfile\nbuild\n')

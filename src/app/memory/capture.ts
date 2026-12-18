@@ -1,6 +1,6 @@
 /** Durable incremental capture at confirmed turn boundaries; every failure is confined to memory. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
 import { KV } from '../../kv.ts'
 import { Later, type Effects } from '../effects.ts'
@@ -117,7 +117,7 @@ export class MemoryCapture {
       // whenIdle() itself does not flush DSH persistence. The durable effect retries a failed flush/inspection.
       const signal = AbortSignal.any([host.lifetime, host.memory.analysisSignal(), AbortSignal.timeout(15_000)])
       await withAbort(host.context.sessionPersistence.flush(), signal)
-      const events = await withAbort(sessionHistory(host.context, batch.sessionId as SessionId, signal), signal)
+      const events = await withAbort(sessionHistory(host.context, SessionId(batch.sessionId), signal), signal)
       signal.throwIfAborted()
       inspected = true
       const cursor = previous

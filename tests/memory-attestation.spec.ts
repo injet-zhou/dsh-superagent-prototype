@@ -1,5 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
@@ -14,6 +16,7 @@ function fixture() {
   const f = memoryFixture(), context = new Context(), lifetime = new AbortController()
   context.reflect.provide('systemPrompt', { tools: () => () => {} })
   const tools = new ToolRuntime(context)
+  tools.setRoot(new NativeToolRegistry())
   execFileSync('git', ['init', '--quiet', f.directory])
   writeFileSync(join(f.directory, 'check.test.cjs'), "require('node:test')('fixture check',()=>require('node:assert/strict').equal(2+2,4))\n")
   execFileSync('git', ['-C', f.directory, 'add', 'check.test.cjs'])
@@ -34,7 +37,7 @@ function fixture() {
   const attestor = new MemoryAttestor({ store: f.store, memory: f.service, lifetime: lifetime.signal, paused: () => false })
   const release = attestor.bind(context, 'worker-ticketA')
   onTestFinished(async () => { lifetime.abort(); release(); await attestor.idle() })
-  const run = (id = 'test-call', command = 'node --test check.test.cjs') => tools.execute({ name: 'bash', callId: ToolCallId(id), arguments: { command }, signal: lifetime.signal })
+  const run = (id = 'test-call', command = 'node --test check.test.cjs') => executeModelToolFixture(context, { name: 'bash', callId: ToolCallId(id), arguments: { command }, signal: lifetime.signal })
   return { ...f, attestor, run, setCode: (next: number) => { code = next }, afterTest: (action: () => void) => { afterTest = action } }
 }
 

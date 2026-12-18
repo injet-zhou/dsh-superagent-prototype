@@ -1,11 +1,8 @@
+import { Context } from '@deepseek-ai/cordis'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { Context, type Fiber } from '@deepseek-ai/cordis'
-import { SettingsForms } from '@deepseek-ai/dsh-settings'
-import { Config, type DeploymentConfig, type Machine } from '../src/deployment.ts'
-import { apply } from '../src/index.ts'
+import { Config, type Machine } from '../src/deployment.ts'
+import { apply, inject } from '../src/index.ts'
+import { settingsProfile } from './fixtures/profile.ts'
 
 // Entry-point tests stub both composition roots; service behavior has integration coverage separately.
 vi.mock('../src/app/applications/service.ts', () => ({ Applications: class {
@@ -26,97 +23,60 @@ vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
   configured() { return true }
   async stop() {}
 } }))
-/** Simulate the Cordis loader updating a volatile configuration reference in place. */
-const commit = (reference: unknown, value: unknown) => { (reference as Record<symbol, (value: unknown) => void>)[Symbol.for('cosmokit.volatile.write')]!(value) }
-
-function context() {
-  const handlers = new Map<string, (paths: readonly (readonly string[])[]) => void>()
-  const configure = vi.fn(() => () => {})
-  const describe = vi.fn(() => [])
-  const ctx = {
-    subprocess: { spawn: vi.fn(), resolveExecutable: vi.fn(), spawnTerminal: vi.fn() },
-    isolate: vi.fn(() => ({ plugin: (plugin: { apply: (child: unknown) => void }) => {
-      let dispose!: () => Promise<void>
-      plugin.apply({ effect: (start: () => () => Promise<void>) => { dispose = start() } })
-      return { dispose }
-    } })),
-    on: vi.fn((name: string, handler: (paths: readonly (readonly string[])[]) => void) => { handlers.set(name, handler) }),
-    inject: vi.fn((_services: string[], callback: (child: unknown) => void) => { callback({ effect: (effect: () => unknown) => effect(), settings: { configure } }) }),
-    effect: vi.fn(),
-    fiber: { restart: vi.fn(async () => {}) },
-    get: vi.fn((name: string) => name === 'settings' ? { describe } : undefined),
-    logger: { info: vi.fn(), error: vi.fn() },
-  }
-  return { ctx, handlers, configure, describe }
+function provideDependencies(ctx: Context) {
+  const subprocess = { spawn: vi.fn(), resolveExecutable: vi.fn(), spawnTerminal: vi.fn() } satisfies Pick<Context['subprocess'], 'spawn' | 'resolveExecutable' | 'spawnTerminal'>
+  for (const name of inject) ctx.reflect.provide(name, name === 'subprocess' ? subprocess : {})
 }
 
-it('reads a limit DSH commits a new value of without a restart, and asks DSH to generate no settings page', async () => {
-  const { ctx, handlers, configure } = context()
-  const config = Config({ stateDir: '/srv/state', promptMaxChars: 5000 })
-  await apply(ctx as never, config)
-  expect(configure).toHaveBeenCalledExactlyOnceWith({ auto: false }, ctx.fiber)
+function context() {
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  provideDependencies(ctx)
+  const describe = vi.fn(() => [])
+  ctx.reflect.provide('settings', { configure: () => () => {}, describe })
+  vi.spyOn(ctx, 'on')
+  vi.spyOn(ctx, 'inject')
+  vi.spyOn(ctx, 'isolate')
+  return { ctx, describe }
+}
+
+const profile = () => settingsProfile({ stateDir: '/srv/state', promptMaxChars: 5000 }, apply, provideDependencies)
+
+it('reads a committed limit without a restart and suppresses the generated settings page', async () => {
+  const { entry, form, update } = await profile()
   const { machine } = runtimes.at(-1)!
+  const fiber = entry.fiber
+  expect(form().autoGenerate).toBe(false)
   expect(machine.promptMaxChars.get()).toBe(5000)
-  commit(config.promptMaxChars, 8000)
+  await update('promptMaxChars', 8000)
   expect(machine.promptMaxChars.get()).toBe(8000)
-  handlers.get('loader/volatile-update')?.([['promptMaxChars']])
-  expect(ctx.fiber.restart).not.toHaveBeenCalled()
+  expect(entry.fiber === fiber).toBe(true)
 })
 
 it('dynamically reconciles repository changes without restarting the plugin and mounts the saved repository list', async () => {
-  const { ctx, handlers, describe } = context()
-  const config = Config({ stateDir: '/srv/state' })
-  await apply(ctx as never, config)
+  const { update, form } = await profile()
   const primary = runtimes.at(-1)!
-  const update = handlers.get('loader/volatile-update')
-  expect(update).toBeDefined()
+  const stop = vi.spyOn(primary, 'stop')
   for (const repositories of [[{ id: 'backend', name: 'Backend' }], []]) {
-    commit(config.repositories, repositories)
-    ctx.fiber.restart.mockClear(); describe.mockClear()
-    update!([['repositories'], ['promptMaxChars']])
-    await vi.waitFor(() => { expect(describe).toHaveBeenCalledTimes(1) })
-    expect(ctx.fiber.restart).not.toHaveBeenCalled()
-    expect(ctx.logger.error).not.toHaveBeenCalled()
-    expect(primary.options.repositories!().map(entry => entry.id)).toEqual(['default', ...repositories.map(entry => entry.id)])
+    await update('repositories', repositories)
+    expect(form().value).toMatchObject({ repositories })
+    await vi.waitFor(() => expect(primary.options.repositories!().map(entry => entry.id)).toEqual(['default', ...repositories.map(entry => entry.id)]))
+    expect(stop).not.toHaveBeenCalled()
   }
 })
 
 it('keeps the DSH settings response available when configuration persistence outlasts one timer turn', async () => {
-  const root = new Context()
-  const home = mkdtempSync(join(tmpdir(), 'repository-settings-'))
-  onTestFinished(async () => { await root.fiber.dispose(); rmSync(home, { recursive: true, force: true }) })
-  root.reflect.provide('loader', { await: async () => {} })
-  root.reflect.provide('profileContext', { home })
-  root.reflect.provide('subprocess', context().ctx.subprocess)
-  const entry = { id: 'superagent', options: { id: 'superagent', config: { stateDir: home } as Record<string, unknown> },
-    fiber: undefined as Fiber | undefined }
-  let owner!: Context
-  root.reflect.provide('configEditor', {
-    entries: () => [entry],
-    configuration: () => [{ entry, inherited: { stateDir: home }, override: entry.options.config }],
-    edit: async (_entry: unknown, change: (current: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>) => {
-      const next = change(entry.options.config, { stateDir: home })
-      entry.options.config = next
-      const fiber = entry.fiber!
-      // Loader commits volatile references, emits the change, then waits for lifecycle work.
-      Object.assign(fiber, { _config: next })
-      commit(fiber.config.repositories, next.repositories)
-      owner.emit('loader/volatile-update', [['repositories']])
-      await fiber.await()
-      // ConfigEditor still has asynchronous file-lock cleanup before Settings reads its response.
-      await new Promise(resolve => setTimeout(resolve, 10))
-    },
+  const { ctx, form, update } = await profile()
+  const edit = ctx.configEditor.edit.bind(ctx.configEditor)
+  vi.spyOn(ctx.configEditor, 'edit').mockImplementation(async (...args) => {
+    await edit(...args)
+    await new Promise(resolve => setTimeout(resolve, 10))
   })
-  const settings = new SettingsForms(root)
-  entry.fiber = await root.plugin({ name: 'test-repository-settings', Config, apply: async (ctx: Context, config: DeploymentConfig) => {
-    owner = ctx
-    await apply(ctx, config)
-  } }, entry.options.config)
   const primary = runtimes.at(-1)!
   const stop = vi.spyOn(primary, 'stop')
   const repositories = [{ id: 'backend', name: 'Backend' }]
-  await settings.mutate('superagent', [{ op: 'set', path: ['repositories'], value: repositories }], settings.describe()[0]!.revision)
-  expect(settings.describe()[0]!.value).toMatchObject({ repositories })
+  await update('repositories', repositories)
+  expect(form().value).toMatchObject({ repositories })
   expect(primary.options.repositories!().map(entry => entry.id)).toEqual(['default', 'backend'])
   expect(stop).not.toHaveBeenCalled()
 })
@@ -124,8 +84,8 @@ it('keeps the DSH settings response available when configuration persistence out
 it('asks DSH to read its settings entry again once a restart it started finished', async () => {
   const { ctx, describe } = context()
   let finish = () => {}
-  ctx.fiber.restart.mockImplementation(() => new Promise<void>(resolve => { finish = resolve }))
-  await apply(ctx as never, Config({ stateDir: '/srv/state' }))
+  vi.spyOn(ctx.fiber, 'restart').mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+  await apply(ctx, Config({ stateDir: '/srv/state' }))
   // Saving a Source account change restarts dsh-superagent, which re-runs setup and refreshes the settings descriptor.
   runtimes.at(-1)!.restart()
   await Promise.resolve()
@@ -136,7 +96,8 @@ it('asks DSH to read its settings entry again once a restart it started finished
 
 it('refuses keys of the previous configuration before registering anything', async () => {
   const { ctx } = context()
-  await expect(apply(ctx as never, Config({ stateDir: '/srv/state', github: { cli: 'gh' } } as never))).rejects.toThrow('github (now on the GitHub Source)')
+  const previous = { stateDir: '/srv/state', github: { cli: 'gh' } }
+  await expect(apply(ctx, Config(previous))).rejects.toThrow('github (now on the GitHub Source)')
   expect(ctx.on).not.toHaveBeenCalled()
   expect(ctx.inject).not.toHaveBeenCalled()
 })
@@ -144,24 +105,25 @@ it('refuses keys of the previous configuration before registering anything', asy
 it('adds isolated local repositories without relocating the existing default state', async () => {
   const { ctx } = context()
   const before = runtimes.length
-  const spawn = ctx.subprocess.spawn
-  await apply(ctx as never, Config({ stateDir: '/srv/state', repositories: [{ id: 'backend', name: 'Backend' }] }))
+  const { subprocess } = ctx
+  const { spawn } = subprocess
+  await apply(ctx, Config({ stateDir: '/srv/state', repositories: [{ id: 'backend', name: 'Backend' }] }))
+  await vi.waitFor(() => expect(runtimes.length).toBe(before + 2))
   const [primary, backend] = runtimes.slice(before)
   expect(primary!.machine.stateDir).toBe('/srv/state')
-  expect(primary!.machine.scopedEnvironment).toBe(true)
-  expect(backend!.machine).toMatchObject({ stateDir: '/srv/state/repositories/backend', repositoryId: 'backend', scopedEnvironment: true })
+  expect(ctx.subprocess.spawn).not.toBe(spawn)
+  expect(backend!.machine).toMatchObject({ stateDir: '/srv/state/repositories/backend', repositoryId: 'backend' })
   expect(ctx.isolate).toHaveBeenCalledExactlyOnceWith('orchestrator')
   expect(primary!.options.repositories!().map(entry => entry.id)).toEqual(['default', 'backend'])
   expect(primary!.options.slots).toBe(backend!.options.slots)
-  const dispose = ctx.effect.mock.calls.at(-1)![0] as () => () => Promise<void>
-  await dispose()()
-  expect(ctx.subprocess.spawn).toBe(spawn)
+  await ctx.fiber.dispose()
+  expect(subprocess.spawn).toBe(spawn)
 })
 
 it('rejects duplicate and reserved repository IDs before mounting any services', async () => {
   for (const repositories of [[{ id: 'default' }], [{ id: 'backend' }, { id: 'backend' }]]) {
     const { ctx } = context()
-    await expect(apply(ctx as never, Config({ stateDir: '/srv/state', repositories }))).rejects.toThrow('duplicate repository id')
+    await expect(apply(ctx, Config({ stateDir: '/srv/state', repositories }))).rejects.toThrow('duplicate repository id')
     expect(ctx.inject).not.toHaveBeenCalled()
   }
 })

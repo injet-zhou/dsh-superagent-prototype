@@ -37,12 +37,15 @@ export class AgentDelivery {
       if (id) this.seen.get(session)?.ids.add(id)
     })
   }
+  private async flush(session: Session): Promise<void> {
+    if (!await this.ctx.sessions.flush(session)) throw new Error('No Session durability listener for delivery')
+  }
   private async history(agent: Agent): Promise<Seen> {
     let seen = this.seen.get(agent.session)
     if (!seen) { seen = { ids: new Set() }; this.seen.set(agent.session, seen) }
     const state = seen
     state.loaded ??= (async () => {
-      await this.ctx.sessionPersistence.flush()
+      await this.flush(agent.session)
       await using handle = await this.ctx.sessionPersistence.open(agent.id, 'read')
       for (let offset = 0; ; ) {
         const { events } = await handle.read(offset, 512)
@@ -81,6 +84,6 @@ export class AgentDelivery {
       else agent.followup(message)
     }
     accepted?.()
-    await this.ctx.sessionPersistence.flush()
+    await this.flush(agent.session)
   }
 }

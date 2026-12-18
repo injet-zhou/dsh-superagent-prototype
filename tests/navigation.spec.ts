@@ -1,23 +1,22 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from 'vitest'
-import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { sessionCatalog } from './fixtures/catalog.ts'
 import { openKnownSession } from '../src/navigation.ts'
 import { initialLocation, parseRoute, remember, setupPage } from '../src/client/route.ts'
-const id = 'orchestrator-test' as SessionId
+const id = SessionId('orchestrator-test')
 function fixture(ready = false) {
   const pending = Promise.withResolvers<void>()
-  const state = { phase: ready ? 'ready' : 'pending', byId: ready ? { [id]: {} } : {} as Record<string, object> }
   const refresh = vi.fn(async () => { await pending.promise })
-  // Navigation reads only catalog readiness and membership, not summary fields.
-  const sessions = { list: { getSnapshot: () => state }, refresh } as unknown as Pick<ISessions, 'list' | 'refresh'>
+  const { state, sessions } = sessionCatalog(ready ? [id] : [], refresh)
+  if (!ready) state.phase = 'pending'
   return { sessions, pending, state, refresh }
 }
 it('waits for initial catalog hydration before opening the linked master', async () => {
-  const { sessions, pending, state } = fixture(); const open = vi.fn()
+  const { sessions, pending, state, refresh } = fixture(); const open = vi.fn()
   const navigation = openKnownSession(sessions, id, open, new AbortController().signal)
   expect(open).not.toHaveBeenCalled()
-  state.phase = 'ready'; state.byId[id] = {}; pending.resolve()
+  Object.assign(state, sessionCatalog([id], refresh).state); pending.resolve()
   await expect(navigation).resolves.toBe(true)
   expect(open).toHaveBeenCalledExactlyOnceWith(id)
 })
@@ -33,10 +32,17 @@ it('reports unavailable targets without calling the throwing Session selector', 
   await expect(navigation).rejects.toMatchObject({ code: 'not-listed' })
   expect(open).not.toHaveBeenCalled()
 })
+it('does not navigate to a retained summary outside the host list', async () => {
+  const { sessions, pending, state } = fixture(true); const open = vi.fn()
+  state.ids = []
+  pending.resolve()
+  await expect(openKnownSession(sessions, id, open, new AbortController().signal)).rejects.toMatchObject({ code: 'not-listed' })
+  expect(open).not.toHaveBeenCalled()
+})
 it('does not navigate after the panel unmounts or a newer request supersedes it', async () => {
-  const { sessions, pending, state } = fixture(); const open = vi.fn(); const controller = new AbortController()
+  const { sessions, pending, state, refresh } = fixture(); const open = vi.fn(); const controller = new AbortController()
   const navigation = openKnownSession(sessions, id, open, controller.signal)
-  controller.abort(); state.phase = 'ready'; state.byId[id] = {}; pending.resolve()
+  controller.abort(); Object.assign(state, sessionCatalog([id], refresh).state); pending.resolve()
   await expect(navigation).resolves.toBe(false); expect(open).not.toHaveBeenCalled()
 })
 it('reopens the page this tab showed last, and the overview for a route that no longer exists', () => {

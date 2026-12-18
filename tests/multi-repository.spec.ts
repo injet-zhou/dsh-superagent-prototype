@@ -1,3 +1,6 @@
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { toolExecution } from './fixtures/tools.ts'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -13,6 +16,7 @@ import type { Trigger } from '../src/core/index.ts'
 import { WorkerSlots } from '../src/executor/dsh.ts'
 import { apply as applySuperagent, inject as superagentDependencies, Config } from '../src/index.ts'
 import { startRuntime } from './fixtures/host.ts'
+import { eventsFor } from './fixtures/session.ts'
 import { testMachine } from './fixtures/deployment.ts'
 import { lockSync } from 'proper-lockfile'
 import { Commands } from '../src/infra/commands.ts'
@@ -20,7 +24,7 @@ import { Commands } from '../src/infra/commands.ts'
 it('isolates identical Issue IDs, Sessions, callbacks and management mutations on one DSH host', async () => {
   const entries: { id: string; name: string; runtime: Runtime }[] = []
   const before = { ...process.env }
-  const h = await startRuntime(undefined, { scopedEnvironment: true }, { repositories: () => entries })
+  const h = await startRuntime(undefined, {}, { repositories: () => entries })
   onTestFinished(() => h.stop())
   entries.push({ id: 'default', name: 'Primary', runtime: h.runtime })
   const stateDir = join(h.directory, 'repositories', 'second')
@@ -35,7 +39,7 @@ it('isolates identical Issue IDs, Sessions, callbacks and management mutations o
   seeded.close()
   h.answers[`${cli} api repos/acme/second --jq {name: .full_name, push: .permissions.push}`] = '{"name":"acme/second","push":true}'
   h.answers['git config -z --show-origin --get-all credential.https://github.com.helper'] = `file:${workerGitConfig(stateDir)}\0${credentialHelper(cli)}\0`
-  const child = new Runtime(h.ctx.isolate('orchestrator'), testMachine({ stateDir, repositoryId: 'second', scopedEnvironment: true }), vi.fn(), { http: false })
+  const child = new Runtime(h.ctx.isolate('orchestrator'), testMachine({ stateDir, repositoryId: 'second' }), vi.fn(), { http: false })
   onTestFinished(() => child.stop())
   entries.push({ id: 'second', name: 'Second', runtime: child })
   await child.ready
@@ -71,7 +75,7 @@ it('isolates identical Issue IDs, Sessions, callbacks and management mutations o
   expect((await h.api('GET', 'repositories')).body).toMatchObject([{ state: 'ready' }, { state: 'paused' }])
   const personal = (runtime: Runtime) => (runtime.executor as unknown as { personal: Map<string, string> }).personal
   const agent = h.agents.get(`worker-${tickets[1]}`)!
-  h.ctx.emit('agent/inbox/claimed', { agent, message: { source: { kind: 'user' } } } as never)
+  eventsFor(h.ctx, agent.id).emit('agent/inbox/claimed', { message: createUserMessage({ source: { kind: 'user' }, content: [] }), turn: 1 })
   expect(personal(h.runtime).has(tickets[1]!)).toBe(false)
   expect(personal(child).has(tickets[1]!)).toBe(true)
 
@@ -79,18 +83,18 @@ it('isolates identical Issue IDs, Sessions, callbacks and management mutations o
   const restore = installScopedEnvironment(h.ctx.subprocess)
   try {
     for (const [index, runtime] of [h.runtime, child].entries()) {
-      const agent = h.agents.get(`worker-${tickets[index]}`) as unknown as { ctx: Context }
-      await agent.ctx.waterfall('tools/execute', {} as never, async () => {
+      const agent = h.ctx.agents.get(SessionId(`worker-${tickets[index]}`))!
+      await agent.ctx.waterfall('tools/execute', toolExecution('bash', { command: 'pwd' }, agent), async () => {
         h.ctx.subprocess.spawn({ argv: ['probe'], cwd: '/', graceMs: 0, stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' } })
-        return { content: [] } as never
+        return { isError: false, value: {}, content: [] }
       })
-      const spec = launches.mock.calls.at(-1)![0] as { env?: NodeJS.ProcessEnv }
+      const spec = launches.mock.calls.at(-1)![0]
       expect(spec.env?.GIT_CONFIG_GLOBAL).toBe(workerGitConfig(runtime.machine.stateDir))
       expect(spec.env?.DSH_SUPERAGENT_GITHUB_REPOSITORY).toBe(runtime.deployment.repository)
       expect(spec.env?.DSH_SUPERAGENT_GITHUB_ACCOUNT).toBe(runtime.deployment.github.login)
     }
   } finally { restore() }
-  h.ctx.emit('agent/disposed', { agent } as never)
+  eventsFor(h.ctx, agent.id).emit('agent/disposed', {})
   expect(personal(child).size).toBe(0)
   h.runtime.engine.stopTicket(tickets[0]!)
   await h.runtime.idle()
@@ -111,7 +115,7 @@ it('mounts the repository Source adapter for every local repository context', as
 })
 
 it('keeps the default service visible to dependent plugins when additional repositories have their own Cordis fibers', async () => {
-  const h = await startRuntime(undefined, { scopedEnvironment: true })
+  const h = await startRuntime()
   onTestFinished(() => h.stop())
   for (const name of ['tools', 'systemPrompt', 'skills']) h.ctx.reflect.provide(name, {})
   let owner!: Context
@@ -197,7 +201,7 @@ it('requires explicit groups and the same endpoint only when WeCom repositories 
 })
 
 it('starts default and fast Sources while another setup is pending and a locked repository reports a catalog error', async () => {
-  const h = await startRuntime(undefined, { scopedEnvironment: true })
+  const h = await startRuntime()
   onTestFinished(() => h.stop())
   for (const name of ['tools', 'systemPrompt', 'skills']) h.ctx.reflect.provide(name, {})
   const stateDir = join(h.directory, 'independent')
@@ -230,7 +234,7 @@ it('starts default and fast Sources while another setup is pending and a locked 
     const result = original(spec)
     if (spec.argv.includes('repos/acme/slow')) { waiting = true; return { ...result, done: slow.promise.then(() => ({ exitCode: 0, signal: null })) } }
     if (spec.argv.includes('credential.https://github.com.helper')) {
-      const env = (spec as { env?: NodeJS.ProcessEnv }).env
+      const { env } = spec
       const text = `file:${env?.GIT_CONFIG_GLOBAL}\0${credentialHelper(cli)}\0`
       return { ...result, collected: { ...result.collected, stdout: { readFrom: () => ({ text, nextOffset: text.length, lossy: false }) } } }
     }

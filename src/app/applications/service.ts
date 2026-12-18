@@ -1,12 +1,9 @@
 /** Application intake, bounded diagnosis, durable repository handoffs and unified replies. */
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
-import { realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { key, latestReport, liveTicket, threadKey, type Mandate, type Thread, type Trigger } from '../../core/index.ts'
 import { pullOf } from '../../sources/github-pull.ts'
 import { family, record, type Key } from '../../kv.ts'
@@ -18,6 +15,7 @@ import { resolveDiscordBot, resolveFeishuBot, resolveWecomBot, workerProbe, type
 import { SourceRegistry } from '../../sources/registry.ts'
 import type { SourceContext, SourceHost } from '../../sources/host.ts'
 import { readRepositoryPath } from '../../sources/github-read.ts'
+import { nativeTools } from '../native-tools.ts'
 import { githubPage } from '../../sources/github-trigger.ts'
 import { AgentDelivery } from '../delivery.ts'
 import { Later } from '../effects.ts'
@@ -390,7 +388,7 @@ export class Applications {
   stop(appId: string, taskId: string): ApplicationTask {
     const task = this.task(appId, taskId)
     task.state = 'stopped'; this.saveTask(task)
-    this.host.context.agents.get(task.sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
+    this.host.context.agents.get(SessionId(task.sessionId))?.cancel({ kind: 'user' }, { keepInbox: false })
     for (const child of task.children) {
       const repo = this.host.repositories().find(repo => repo.id === child.repositoryId)?.runtime
       const ticket = repo?.store.tickets.get(child.ticketId)
@@ -550,7 +548,7 @@ export class Applications {
   }
   private async agent(task: ApplicationTask): Promise<Agent> {
     const ctx = this.host.context
-    let result = await ctx.sessionController.resolveAgent(task.sessionId as SessionId)
+    let result = await ctx.sessionController.resolveAgent(SessionId(task.sessionId))
     const creating = 'error' in result && result.error.code === 'session/not-found'
     if (creating) {
       // A recreated Session has no history for the previous delivery cursor.
@@ -559,8 +557,8 @@ export class Applications {
         delete current.delivered; this.saveTask(current)
       }
       const workspace = await ctx.workspaceRegistry.create(this.host.primary.machine.stateDir)
-      await ctx.sessionController.create({ sessionId: task.sessionId as SessionId, workspaceId: workspace.id, agentPreset: 'dsh-superagent-router' })
-      result = await ctx.sessionController.resolveAgent(task.sessionId as SessionId)
+      await ctx.sessionController.create({ sessionId: SessionId(task.sessionId), workspaceId: workspace.id, agentPreset: 'dsh-superagent-router' })
+      result = await ctx.sessionController.resolveAgent(SessionId(task.sessionId))
     }
     if ('error' in result) throw result.error
     const agent = result.agent
@@ -583,18 +581,7 @@ export class Applications {
       this.bindings.set(agent, disposers)
       try {
         // A code transport is itself an execution capability; expose only native diagnosis calls.
-        if (typeof agent.ctx.tools.presentAs === 'function') disposers.push(agent.ctx.tools.presentAs('native'))
-        else {
-          // DSH 0.2.2 moved presentation into scoped executors; load the host's matching implementation.
-          const host = ctx.extend({ baseUrl: pathToFileURL(realpathSync(process.argv[1]!)).href })
-          const { NativeToolExecutor } = await host.loader.import('@deepseek-ai/dsh-tool-executor-native') as {
-            NativeToolExecutor: new (ctx: Context) => unknown
-          }
-          const runtime = agent.ctx.tools as unknown as { setExecutor(executor: unknown): () => void }
-          disposers.push(runtime.setExecutor(new NativeToolExecutor(agent.ctx)))
-        }
-        // Restrict inherited preset tools before registering our local, task-scoped tools.
-        disposers.push(agent.ctx.tools.restrict({ allow: [] }))
+        await nativeTools(agent, [], tools.map(tool => tool.name), disposers)
         disposers.push(agent.ctx.tools.guard(execution => {
           if (!tools.some(tool => tool.name === execution.name)) return 'Only application diagnosis tools are available'
           try { this.authorizeTask(this.task(task.applicationId, task.id)); return undefined } catch { return 'Application task is no longer authorized' }
@@ -628,7 +615,7 @@ export class Applications {
     if (this.timer) clearInterval(this.timer)
     this.abort.abort()
     await this.starting?.catch(() => {})
-    for (const task of this.allTasks()) this.host.context.agents.get(task.sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
+    for (const task of this.allTasks()) this.host.context.agents.get(SessionId(task.sessionId))?.cancel({ kind: 'user' }, { keepInbox: true })
     await this.ticking
     for (const [agent, disposers] of this.bindings) { await agent.whenIdle(); for (const dispose of disposers.reverse()) dispose() }
     for (const source of this.hosts.values()) source.stop()

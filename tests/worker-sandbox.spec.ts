@@ -6,7 +6,10 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { expect, it, onTestFinished, vi } from 'vitest'
+import { expect, it, onTestFinished } from 'vitest'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolHostId } from '@deepseek-ai/dsh-tools'
+import { toolExecution } from './fixtures/tools.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { CredentialStore } from '../src/infra/credentials.ts'
 import { writeEnvironment } from '../src/infra/environment.ts'
@@ -39,21 +42,25 @@ it('rejects the first secret before writing anything if isolation is unavailable
 })
 
 it('isolates ticket preparation and session shells even when only a peer uses managed credentials', async () => {
-  const h = await startRuntime(undefined, { scopedEnvironment: true })
+  const h = await startRuntime()
   const spawn = h.subprocess.spawn
   const restore = installScopedEnvironment(h.ctx.subprocess, id => id === h.runtime.masterId, () => h.runtime.credentials.isolationRequired)
   onTestFinished(async () => { restore(); await h.stop() })
   await h.runtime.credentials.save({ kind: 'github', label: 'Peer', token: 'peer-secret' })
-  expect(() => h.ctx.subprocess.spawn({ env: { DSH_SESSION_ID: h.runtime.masterId } } as never)).toThrow('outside its worker sandbox')
+  expect(() => h.ctx.subprocess.spawn({ argv: ['bash'], cwd: h.directory, graceMs: 1,
+    stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' }, env: { DSH_SESSION_ID: h.runtime.masterId } })).toThrow('outside its worker sandbox')
   const { sessionId } = await h.acceptedTicket(feishu('1', 'check the project'))
   expect(spawn.mock.calls.some(([spec]) => spec.argv[0] === '/usr/bin/bwrap' && spec.argv.includes('sh'))).toBe(true)
   for (const id of [sessionId, h.runtime.masterId]) {
     const agent = h.ctx.agents.get(SessionId(id))!
-    const guards = vi.mocked(agent.ctx.tools.guard).mock.calls
-    expect(guards.some(([guard]) => guard({ name: 'read' } as never)?.includes('Bash'))).toBe(true)
-    await agent.ctx.waterfall('tools/execute', { name: 'bash' } as never, async () => {
+    for (const name of ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'read_image']) {
+      expect(agent.ctx.tools.checkGuards(toolExecution(name, {}, agent))?.reason).toContain('Bash')
+    }
+    const bash = toolExecution('bash', { command: 'pwd' }, agent)
+    expect(agent.ctx.tools.checkGuards({ ...bash, host: { id: brandString<ToolHostId>('remote') } })?.reason).toContain('local host')
+    await agent.ctx.waterfall('tools/execute', bash, async () => {
       h.ctx.subprocess.spawn({ argv: ['bash', '-c', 'pwd'], cwd: h.directory, graceMs: 1, stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' } })
-      return { content: [] } as never
+      return { isError: false, value: {}, content: [] }
     })
     expect(spawn.mock.calls.at(-1)![0].argv[0]).toBe('/usr/bin/bwrap')
   }

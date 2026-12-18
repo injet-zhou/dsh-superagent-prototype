@@ -23,7 +23,7 @@ export function repositoryState(entry: RepositoryCatalog[number]) {
   return entry.error || problems.length || Object.values(entry.health ?? {}).some(health => health.state === 'error' || health.code === 'setupPending')
     ? 'error' : entry.state ?? 'starting'
 }
-interface RepositoryConfig { id: string; name: string }
+type RepositoryConfig = { id: string; name: string }
 export interface ManagementProps {
   view: ManagementView
   entries: RepositoryCatalog | undefined
@@ -153,7 +153,7 @@ export function ManagementPanel({ view, entries, error, form, scope, configurati
     if (!valid) return
     void mutation.run([...configured, { id, name: name.trim() || id }], { id, adding: true })
   }
-  const readOnly = !form ? t('repositoryNoForms') : snapshot?.mode === 'memory' ? t('repositoryReadOnly')
+  const readOnly = !form ? t('repositoryNoForms')
     : snapshot?.status === 'loading' ? t('loading') : snapshot?.status === 'unavailable' ? t('repositoryUnavailable') : t('repositoryReadOnly')
   const load = entries?.find(entry => entry.globalLoad)?.globalLoad
   return <div className="dt-page"><div className="dt-column">
@@ -195,7 +195,7 @@ export function ManagementPanel({ view, entries, error, form, scope, configurati
       </>}
     </main>
     <Modal open={adding} onClose={() => { if (!mutation.busy) setAdding(false) }} title={t('repositoryAdd')} closeLabel={t('close')}
-      description={t('repositoryAddRestart')} footer={<>
+      description={t('repositoryAddHint')} footer={<>
         <Button disabled={mutation.busy} onClick={() => setAdding(false)}>{t('cancel')}</Button>
         <Button variant="primary" type="submit" form="dt-repository-add" disabled={!editable || mutation.busy || !valid}>{t('repositoryAdd')}</Button>
       </>}>

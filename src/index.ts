@@ -3,10 +3,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
+import { Sessions } from './app/sessions.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 import { join } from 'node:path'
 import type { RepositoryMount, SourceDisposer, SourceHost } from './sources/host.ts'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkerSlots, ticketOfSession } from './executor/dsh.ts'
 import { installScopedEnvironment } from './infra/scoped-environment.ts'
 import { assertRepositoryIsolation } from './app/repository-isolation.ts'
@@ -15,7 +16,7 @@ import { CredentialStore } from './infra/credentials.ts'
 import { verifyWorkerIsolation } from './infra/worker-sandbox.ts'
 
 export const name = 'dsh-superagent'
-export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
+export const inject = ['agents', 'sessions', 'sessionController', 'sessionPersistence', 'sessionProjections', 'sessionQuery', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess', 'modelController']
 export { Config }
 
 interface RepositoryEntry {
@@ -65,10 +66,13 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   }
   const isMulti = () => repositories.length > 1
   const managedSession = (id: string): boolean => {
-    for (let depth = 0; id && depth < 16; depth++) {
-      if (applications?.isManaged(id) || repositories.some(({ runtime }) => runtime && (runtime.masterId === id
+    const seen = new Set<string>()
+    while (id && !seen.has(id)) {
+      seen.add(id)
+      const agent = ctx.agents.get(SessionId(id))
+      if ((agent && Sessions.manages(agent)) || applications?.isManaged(id) || repositories.some(({ runtime }) => runtime && (runtime.masterId === id
         || !!runtime.store.tickets.get(ticketOfSession(id) ?? '') || !!runtime.reviews.session(id)))) return true
-      id = String(ctx.agents.get(id as SessionId)?.session.header.parentSession ?? '')
+      id = agent?.session.header.parentSession ?? ''
     }
     return false
   }
@@ -97,7 +101,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const mountAdditionalRepository = (entry: RepositoryEntry): void => {
     const fiber = ctx.isolate('orchestrator').plugin({ name: `dsh-superagent-repository-${entry.id}`, inject, apply: child => {
       try {
-        const repoRuntime = new Runtime(child, { ...machine, stateDir: join(machine.stateDir, 'repositories', entry.id), rootStateDir: machine.stateDir, repositoryId: entry.id, scopedEnvironment: true }, restart,
+        const repoRuntime = new Runtime(child, { ...machine, stateDir: join(machine.stateDir, 'repositories', entry.id), rootStateDir: machine.stateDir, repositoryId: entry.id }, restart,
           { http: false, credentials, repositories: () => repositories, slots, globalLoad, applications: () => applications, validateSettings: validateSettings(entry.id) })
         entry.runtime = repoRuntime
         entry.error = undefined
@@ -109,9 +113,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         publish(repoRuntime)
       } catch (error) { entry.error = String(error); ctx.logger.error('Repository %s failed: %s', entry.id, entry.error) }
     } })
-    entry.dispose = async () => {
-      await Promise.resolve(fiber.dispose())
-    }
+    entry.dispose = () => fiber.dispose()
     void Promise.resolve(fiber).catch(error => { entry.error = String(error) })
   }
 
@@ -158,7 +160,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
 
   let runtime: Runtime
   try {
-    runtime = new Runtime(ctx, { ...machine, rootStateDir: machine.stateDir, scopedEnvironment: true }, restart,
+    runtime = new Runtime(ctx, { ...machine, rootStateDir: machine.stateDir }, restart,
       { credentials, repositories: () => repositories, watchRepositories, slots, globalLoad, aggregateHealth, applications: () => applications, validateSettings: validateSettings('default') })
   } catch (error) { restore(); throw error }
   repositories[0]!.runtime = runtime

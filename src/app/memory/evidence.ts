@@ -1,5 +1,5 @@
 /** Host-controlled source replay. The model cannot choose a Session, path or command to execute. */
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { CaptureHost } from './capture.ts'
 import { withAbort } from './capture.ts'
 import type { MemoryAnalysisInput } from './analyzer.ts'
@@ -47,7 +47,7 @@ export async function resolveEvidence(host: Pick<CaptureHost, 'store' | 'context
     try {
       let history = sessions.get(evidence.sessionId)
       if (!history) {
-        history = sessionHistory(host.context, evidence.sessionId as SessionId, signal, directory)
+        history = sessionHistory(host.context, SessionId(evidence.sessionId), signal, directory)
         sessions.set(evidence.sessionId, history)
       }
       const raw = await withAbort(history, signal)

@@ -1,5 +1,5 @@
 # dsh-superagent bundle layer: inserts the plugins without configuration, and the agent presets its Sessions run under. The
-# profile supplies the `dsh-superagent` entry's stateDir (see docs/006-deployment.md and examples/profile.cordis.patch.yml); the plugin
+# profile supplies the `dsh-superagent` entry's stateDir (see examples/profile.cordis.patch.yml); the plugin
 # refuses to start without stateDir.
 - insert:
     - id: dsh-superagent
@@ -23,7 +23,7 @@
     # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left
     # out: questions to a person, presenting, plan mode, the plugin manager and market, scheduling, goals, workflows, web fetch,
     # and forked subagents, which would run under this preset; spawned subagents run under `standard`, whose shell moves a
-    # command to a background job only after 60 seconds, as a subagent's jobs are killed when it ends. A preset row has no
+    # command to a background job only after 60 seconds and disables interrupt_agent. A preset row has no
     # setting that hides it from the preset picker, so its name and description say whom it is for.
     - id: dsh-superagent-worker-preset
       name: '@deepseek-ai/dsh-agent-preset'
@@ -64,12 +64,20 @@
                   maxTimeoutMs: 5000
               - id: tool-bash
                 name: '@deepseek-ai/dsh-tool-bash'
+                config:
+                  enableRunInBackground: true
+                  promoteOnTimeout: true
                 disabled: !!js process.platform === 'win32'
               - id: tool-pwsh
                 name: '@deepseek-ai/dsh-tool-pwsh'
+                config:
+                  enableRunInBackground: true
+                  promoteOnTimeout: true
                 disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
@@ -109,6 +117,8 @@
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: true
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
@@ -164,9 +174,15 @@
                   maxTimeoutMs: 5000
               - id: tool-bash
                 name: '@deepseek-ai/dsh-tool-bash'
+                config:
+                  enableRunInBackground: true
+                  promoteOnTimeout: true
                 disabled: !!js process.platform === 'win32'
               - id: tool-pwsh
                 name: '@deepseek-ai/dsh-tool-pwsh'
+                config:
+                  enableRunInBackground: true
+                  promoteOnTimeout: true
                 disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
@@ -229,9 +245,15 @@
                   maxTimeoutMs: 5000
               - id: tool-bash
                 name: '@deepseek-ai/dsh-tool-bash'
+                config:
+                  enableRunInBackground: true
+                  promoteOnTimeout: true
                 disabled: !!js process.platform === 'win32'
               - id: tool-pwsh
                 name: '@deepseek-ai/dsh-tool-pwsh'
+                config:
+                  enableRunInBackground: true
+                  promoteOnTimeout: true
                 disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'

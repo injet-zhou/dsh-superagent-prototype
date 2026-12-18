@@ -1,21 +1,17 @@
 /** The bundle's patch, read with the entry-list dialect DSH reads bundle patches with, and the agent preset it defines. */
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { applyEntryPatches, parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
+import type { EntryOptions as Row } from '@deepseek-ai/cordis-plugin-loader'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { REVIEWER_PRESET, ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
 
-interface Row { id?: string; name: string; disabled?: unknown; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
-/** The patch as DSH reads it: Cordis's include plugin parses `!!js` scalars, and applies the inserts to an entry list. */
-async function patched(): Promise<Row[]> {
-  const cordis = createRequire(createRequire(import.meta.url).resolve('@deepseek-ai/cordis/package.json'))
-  const include = cordis.resolve('@deepseek-ai/cordis-plugin-include')
-  const { entryListSchema, applyEntryPatches } = await import(include) as {
-    entryListSchema: unknown; applyEntryPatches(data: Row[], patches: unknown[], warn: (message: string) => void): Row[] }
-  const yaml = await import(createRequire(include).resolve('js-yaml')) as { load(text: string, options: { schema: unknown }): unknown }
-  const patches = yaml.load(readFileSync(join(import.meta.dirname, '..', 'cordis.patch.yml'), 'utf8'), { schema: entryListSchema }) as unknown[]
+/** Use the host's YAML dialect (including !!js expressions), patch index and insert semantics. */
+function patched(): Row[] {
+  const patches = parseEntryYaml(readFileSync(join(import.meta.dirname, '..', 'cordis.patch.yml'), 'utf8'))
+  if (!Array.isArray(patches)) throw new Error('Expected a list of entry patches')
   const warnings: string[] = []
-  const rows = applyEntryPatches([], patches, message => { warnings.push(message) })
+  const { data: rows } = applyEntryPatches([], patches, message => { warnings.push(message) })
   expect(warnings).toEqual([])
   return rows
 }
@@ -26,8 +22,8 @@ const flat = (rows: readonly Row[]): Row[] => rows.flatMap(row => [row, ...Array
 const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.config as { id?: string; order?: number; plugins: Row[] })
   .find(config => config?.id === id)!
 
-it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
-  const rows = await patched()
+it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', () => {
+  const rows = patched()
   expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-discord', 'dsh-superagent-wecom',
     'dsh-superagent-worker-preset', 'dsh-superagent-router-preset', 'dsh-superagent-reviewer-preset'])
   const preset = presetOf(rows, WORKER_PRESET)
@@ -37,6 +33,12 @@ it('defines the worker preset Executor Sessions run under, with a shell that mov
   expect(named('@deepseek-ai/dsh-bash-sandbox')).toEqual([{ timeoutMs: 5000, maxTimeoutMs: 5000 }])
   expect(named('@deepseek-ai/dsh-pwsh-sandbox')).toEqual([{ timeoutMs: 5000, maxTimeoutMs: 5000 }])
   expect(named('@deepseek-ai/dsh-tool-jobs')).toEqual([{ waitTimeoutMs: 5000, maxWaitTimeoutMs: 5000 }])
+  expect(named('@deepseek-ai/dsh-tool-fs')).toEqual([{ applyPatch: false }])
+  expect(named('@deepseek-ai/dsh-tool-subagent-control')).toEqual([{ interrupt: true }])
+  for (const role of [WORKER_PRESET, REVIEWER_PRESET, ROUTER_PRESET]) {
+    for (const shell of ['bash', 'pwsh']) expect(flat(presetOf(rows, role).plugins).find(row => row.name === `@deepseek-ai/dsh-tool-${shell}`)?.config)
+      .toEqual({ enableRunInBackground: true, promoteOnTimeout: true })
+  }
   expect(named('@deepseek-ai/dsh-tool-web')).toEqual([expect.objectContaining({ fetch: false })])
   // Spawned subagents run under standard, whose shell moves a command to the background only after 60 s; forked ones, which would run under
   // this preset, are left out.
@@ -51,8 +53,8 @@ it('defines the worker preset Executor Sessions run under, with a shell that mov
     '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc']) expect(names).not.toContain(name)
 })
 
-it('defines an independent reviewer preset without automatic instructions, editing, skills or delegation', async () => {
-  const preset = presetOf(await patched(), REVIEWER_PRESET)
+it('defines an independent reviewer preset without automatic instructions, editing, skills or delegation', () => {
+  const preset = presetOf(patched(), REVIEWER_PRESET)
   const plugins = flat(preset.plugins)
   expect(plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs')?.config).toEqual({ write: false, edit: false })
   expect(plugins.some(row => row.name === '@deepseek-ai/dsh-tool-fs-search')).toBe(true)
@@ -62,8 +64,8 @@ it('defines an independent reviewer preset without automatic instructions, editi
   }
 })
 
-it('defines the router preset the main Session runs under: the worker\'s 5-second shell and job waits, and only the tools it uses', async () => {
-  const rows = await patched()
+it('defines the router preset the main Session runs under: the worker\'s 5-second shell and job waits, and only the tools it uses', () => {
+  const rows = patched()
   const router = presetOf(rows, ROUTER_PRESET), worker = presetOf(rows, WORKER_PRESET)
   expect(router.order).toBe(91)
   const plugins = flat(router.plugins)
@@ -83,13 +85,13 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
     '@deepseek-ai/dsh-command-goal', '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc']) expect(names, name).not.toContain(name)
 })
 
-it('wires every *-watch entry consistently across tsdown.config.ts, package.json exports and cordis.patch.yml', async () => {
+it('wires every *-watch entry consistently across tsdown.config.ts, package.json exports and cordis.patch.yml', () => {
   const root = join(import.meta.dirname, '..')
   const tsdown = readFileSync(join(root, 'tsdown.config.ts'), 'utf8')
   const watches = [...tsdown.matchAll(/['"]([a-z0-9-]+-watch)['"]\s*:/g)].map(match => match[1]!).sort()
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { exports: Record<string, string> }
   const exported = Object.keys(pkg.exports).filter(key => key.endsWith('-watch')).map(key => key.slice(2)).sort()
-  const patchPlugins = (await patched()).map(row => row.name).filter(name => name.endsWith('-watch')).map(name => name.split('/')[1]!).sort()
+  const patchPlugins = (patched()).map(row => row.name).filter(name => name.endsWith('-watch')).map(name => name.split('/')[1]!).sort()
   expect(watches.length).toBeGreaterThan(0)
   expect(exported).toEqual(watches)
   expect(patchPlugins).toEqual(watches)

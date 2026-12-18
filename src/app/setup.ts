@@ -1,8 +1,8 @@
 /** Probes repository and account CLIs, configures the worker execution environment and command shims, and tracks setup readiness. */
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
-import { GithubAccountsSchema, SETUP_FIELDS, resolveDeployment, resolveFeishuBot, resolveDiscordBot, resolveWecomBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
-import { agentVariables, applyEnvironment, runAsWorker, sourceProcessEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
+import { GithubAccountsSchema, SETUP_FIELDS, resolveDeployment, resolveFeishuBot, resolveDiscordBot, resolveWecomBot, type Deployment, type Machine } from '../deployment.ts'
+import { agentVariables, runAsWorker, sourceProcessEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
 import { delimiter } from 'node:path'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
@@ -56,7 +56,6 @@ export class Setup {
   private readonly path: string
   /** Environment variables pointing agent subprocesses at the isolated git config and command shims. */
   private readonly variables: Record<string, string | undefined>
-  private restoreEnvironment?: () => void
   constructor(private readonly host: SetupHost) {
     this.path = withoutDirectory(process.env.PATH ?? '', workerBin(host.machine.stateDir))
     this.variables = agentVariables(host.machine.stateDir)
@@ -110,13 +109,11 @@ export class Setup {
   async blockCommands(blocked: readonly string[]): Promise<void> {
     if (this.resolved) await writeEnvironment(this.resolved, blocked)
   }
-  restore(): void { this.restoreEnvironment?.(); this.restoreEnvironment = undefined }
   /** Probes CLIs the way worker shells run them, using `stateDir` as `cwd` since it exists even before the repository clone is valid. */
   probe() {
     const { context, machine, lifetime } = this.host
-    if (machine.scopedEnvironment) return (argv: string[]) => runAsWorker(context.subprocess, argv, machine.stateDir,
+    return (argv: string[]) => runAsWorker(context.subprocess, argv, machine.stateDir,
       AbortSignal.any([lifetime, AbortSignal.timeout(60_000)]), this.commandEnvironment)
-    return workerProbe(context.subprocess, machine.stateDir, machine.stateDir, lifetime)
   }
   private async resolve(settings: Settings): Promise<Deployment> {
     const { context, machine, lifetime, credentials } = this.host
@@ -147,12 +144,7 @@ export class Setup {
       throw new SetupError('environmentFailed', { output: credentials ? credentials.redactSync(detail) : detail })
     }
     await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
-    // Reloads rewrite the same worker files. Keep the environment snapshot from before the first setup.
-    if (!machine.scopedEnvironment) this.restoreEnvironment ??= applyEnvironment(this.variables, machine.stateDir, this.path)
-    await verifyEnvironment(resolved, context.subprocess, lifetime, machine.scopedEnvironment ? this.executionEnvironment : undefined).catch((error: unknown) => {
-      this.restore()
-      machineProblem(error)
-    })
+    await verifyEnvironment(resolved, context.subprocess, lifetime, this.executionEnvironment).catch(machineProblem)
     return resolved
   }
 }

@@ -11,13 +11,19 @@ export class SessionNavigationError extends Error {
 }
 
 /** Select `id` in the workspace once the catalog lists it, unless aborted first. */
-export async function openKnownSession(sessions: Pick<ISessions, 'list' | 'refresh'>, id: SessionId, open: (id: SessionId) => void, signal: AbortSignal): Promise<boolean> {
+export async function openKnownSession(sessions: Pick<ISessions, 'list' | 'refresh'>, id: string, open: (id: SessionId) => void, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return false
-  if (sessions.list.getSnapshot().phase !== 'ready' || !sessions.list.getSnapshot().byId[id]) await sessions.refresh()
-  if (signal.aborted) return false
-  const list = sessions.list.getSnapshot()
-  if (list.phase !== 'ready') throw new SessionNavigationError('not-ready')
-  if (!list.byId[id]) throw new SessionNavigationError('not-listed')
-  open(id)
+  // byId also includes retained subagent summaries. Only ids identifies the host's navigable catalog.
+  let list = sessions.list.getSnapshot()
+  const listed = () => list.phase === 'ready' ? list.ids.find(candidate => candidate === id) : undefined
+  let target = listed()
+  if (!target) {
+    await sessions.refresh()
+    if (signal.aborted) return false
+    list = sessions.list.getSnapshot()
+    target = listed()
+    if (!target) throw new SessionNavigationError(list.phase === 'ready' ? 'not-listed' : 'not-ready')
+  }
+  open(target)
   return true
 }

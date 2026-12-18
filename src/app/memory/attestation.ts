@@ -40,7 +40,7 @@ export class MemoryAttestor {
     const eligible = () => !host.lifetime.aborted && host.memory.captureEnabled() && !host.paused()
       && !!host.store.tickets.get(ticketId) && liveTicket(host.store.tickets.get(ticketId)!)
     const around = context.on('tools/execute', async (exec, next) => {
-      if (!eligible() || exec.name !== 'bash' || reservation || exec.agent && String(exec.agent.session.id) !== sessionId) return next()
+      if (!eligible() || exec.host !== undefined || exec.name !== 'bash' || reservation || exec.agent && String(exec.agent.session.id) !== sessionId) return next()
       const args = exec.arguments
       if (!args || typeof args !== 'object' || !('command' in args) || typeof args.command !== 'string') return next()
       const command = args.command.trim()
